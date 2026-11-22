@@ -1,0 +1,22 @@
+[package]
+name = "lock-wayland"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+anyhow = "1"
+age = { version = "0.11.2", default-features = false }
+zeroize = "1"
+rpassword = "7"
+libc = "0.2"
+font8x8 = "0.3"
+if-addrs = "0.15"
+ssh-key = { version = "0.6", default-features = false, features = ["std"] }
+smithay-client-toolkit = "0.20"
+wayland-client = "0.31"
+
+[profile.release]
+strip = true
