@@ -1,0 +1,15 @@
+[package]
+name = "lock-greeter"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+drm = "0.15"
+font8x8 = "0.3"
+libc = "0.2"
+lock-common = { path = "../lock-common" }
+zeroize = "1"

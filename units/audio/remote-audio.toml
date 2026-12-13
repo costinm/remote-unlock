@@ -1,0 +1,23 @@
+[Service]
+ExecStart = "/opt/remote-unlock/bin/remote-audio serve"
+SupplementaryGroups = ["audio"]
+NoNewPrivileges = true
+CapabilityBoundingSet = []
+
+[Socket]
+Accept = false
+SocketMode = 0o660
+SocketGroup = "system"
+
+[[Socket.Listen]]
+Type = "stream"
+Address = "/run/mesh/remote-audio.sock"
+Name = "control"
+
+[[Socket.Listen]]
+Type = "datagram"
+Address = "0.0.0.0:46000"
+Name = "rtp"
+
+[Environment]
+DBUS_SYSTEM_BUS_ADDRESS = "unix:path=/run/mesh/bt-bus.sock"

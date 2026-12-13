@@ -41,15 +41,25 @@ def wait_line(proc, expected, timeout=30):
     raise AssertionError(f"timeout waiting for {expected}; stdout={seen!r}; code={proc.poll()}")
 
 
+def test_runtime():
+    parent = Path("/run/user")
+    runtime = parent / str(os.geteuid())
+    if not parent.is_mount() or not (parent / ".remote-unlock-test").is_file():
+        raise SystemExit("Run with a private /run/user mount (see docs/building.md)")
+    if os.geteuid() == 0 or not runtime.is_dir() or any(runtime.iterdir()):
+        raise SystemExit("Expected an empty runtime directory for the non-root test UID")
+    return runtime
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve())
+    unlock_bin = str(Path(binary).with_name("unlock"))
     for tool in ("labwc", "wtype"):
         if not shutil.which(tool):
             raise SystemExit(f"BLOCKED: missing {tool}; use nix develop")
-    with tempfile.TemporaryDirectory(prefix="lock-wayland-", dir="/tmp/opencode") as tmp:
+    with tempfile.TemporaryDirectory(prefix="lock-wayland-") as tmp:
         root = Path(tmp)
-        runtime = root / "runtime"
-        runtime.mkdir(mode=0o750)
+        runtime = test_runtime()
         runtime.chmod(0o750)
         config = root / "labwc"
         config.mkdir()
@@ -75,7 +85,7 @@ def main():
         def terminal():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-        init = subprocess.Popen([binary, "init"], env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=terminal)
+        init = subprocess.Popen([unlock_bin, "pin"], env=env, stdin=slave, stdout=slave, stderr=slave, preexec_fn=terminal)
         os.close(slave)
         data = b""
         end = time.monotonic() + 60
@@ -86,10 +96,10 @@ def main():
                     data += os.read(master, 4096)
                 except OSError:
                     break
-                if sent == 0 and b"New desktop-only passphrase:" in data:
+                if sent == 0 and b"New local PIN/passphrase:" in data:
                     os.write(master, fixture + b"\n")
                     sent = 1
-                if sent == 1 and b"Repeat passphrase:" in data:
+                if sent == 1 and b"Repeat PIN/passphrase:" in data:
                     os.write(master, fixture + b"\n")
                     sent = 2
         os.close(master)
@@ -103,11 +113,11 @@ def main():
         clients = []
         client_logs = []
 
-        def client(*args, pass_fds=()):
+        def client(*args, pass_fds=(), command="lock"):
             log = open(root / f"client-{len(clients)}.log", "w+")
             client_logs.append(log)
             proc = subprocess.Popen(
-                [binary, "lock", *args], env=env,
+                [binary, command, *args], env=env,
                 stdout=subprocess.PIPE, stderr=log,
                 text=True, bufsize=1, pass_fds=pass_fds,
             )
@@ -147,14 +157,14 @@ def main():
             sockets = [p for p in runtime.glob("wayland-*") if not p.name.endswith(".lock")]
             assert any(p.name == "wayland-0" for p in sockets)
             assert "WAYLAND_DISPLAY" not in env
-            credential = root / "config/lock-wayland/desktop.age"
+            credential = root / "config/remote-unlock/pin.hash"
             saved = credential.read_bytes()
             credential.unlink()
-            private = runtime / "lock-wayland"
+            private = runtime / "seat-local"
             assert subprocess.run([binary, "unlock"], env=env, capture_output=True).returncode != 0
             assert not private.exists(), "unlock created a missing endpoint directory"
             private.mkdir(mode=0o700)
-            endpoint = private / "lock-wayland.sock"
+            endpoint = private / "lock.sock"
             # Default has no credential dependency and ignores all keyboard
             # authentication. Invalid endpoints must refuse before requesting lock.
             for options in ((), ("--service-fd", "999999")):
@@ -185,6 +195,124 @@ def main():
             assert runtime.stat().st_mode & 0o7777 == 0o750
             assert private.stat().st_mode & 0o7777 == 0o700
             print("PASS: no-credential default, endpoint failures refuse lock, keyboard ignored, same-UID unlock")
+
+            display = private / "display.sock"
+            keyboard_env = dict(env, WAYLAND_DISPLAY="wayland-0")
+
+            def press(key, target=None):
+                target = locker if target is None else target
+                # Install the virtual keyboard and wait for lock-surface focus
+                # before the first press, just as for passphrase entry.
+                with subprocess.Popen(
+                    ["wtype", "-", "-k", key], stdin=subprocess.PIPE, env=keyboard_env
+                ) as keyboard:
+                    try:
+                        if target not in input_ready and not getattr(target, "test_input_ready", False):
+                            wait_line(target, "INPUT_READY")
+                        input_ready.add(target)
+                        keyboard.communicate(input=b"", timeout=5)
+                        assert keyboard.returncode == 0
+                    finally:
+                        if keyboard.poll() is None:
+                            keyboard.kill()
+
+            def wait_display(present, path=display, target=None):
+                target = locker if target is None else target
+                deadline = time.monotonic() + 5
+                while path.exists() != present:
+                    assert target.poll() is None, "display client exited unexpectedly"
+                    assert time.monotonic() < deadline, f"{path.name} present={path.exists()}"
+                    time.sleep(0.05)
+
+            preview_path = private / "display-preview.sock"
+            refused = client("--password", command="run")
+            assert refused.wait(timeout=5) != 0
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as reserved:
+                reserved.bind(str(display))
+                reserved.listen()
+                inode = display.stat().st_ino
+                preview = client(command="run")
+                wait_line(preview, "PREVIEW_INPUT_READY")
+                assert not preview_path.exists(), "preview receiver opened without local consent"
+                assert not endpoint.exists(), "preview bound an unlock endpoint"
+                press("F2", preview)
+                wait_display(True, preview_path, preview)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sender:
+                    sender.connect(str(preview_path))
+                    sender.sendall(b"\x00\x00\x00\x05hello")
+                    # A separate client can acquire a real lock while preview is live.
+                    locker = client()
+                    wait_line(locker, "LOCKED")
+                    assert preview.poll() is None
+                    assert display.stat().st_ino == inode
+                    subprocess.run([binary, "unlock"], env=env, capture_output=True, check=True, timeout=5)
+                    assert locker.wait(timeout=5) == 0
+                wait_display(False, preview_path, preview)
+                assert not endpoint.exists() and display.stat().st_ino == inode
+                preview.terminate()
+                stdout, _ = preview.communicate(timeout=5)
+                assert "LOCKED" not in stdout and "Unlock:" not in stdout
+            display.unlink()
+            print("PASS: preview requires consent, isolates sockets, and does not lock the compositor")
+
+            locker = client("--remote-display")
+            wait_line(locker, "LOCKED")
+            assert not display.exists(), "receiver opened without local consent"
+            press("F2")
+            wait_display(True)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sender:
+                sender.connect(str(display))
+                sender.sendall(b"\x00\x00\x00\x05hello")
+                press("Escape")
+                wait_display(False)
+            press("F2")
+            wait_display(True)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sender:
+                sender.connect(str(display))
+                sender.sendall(b"\x00\x00\x10\x01")  # invalid: 4097 bytes
+                wait_display(False)
+            press("F2")
+            wait_display(True)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sender:
+                sender.connect(str(display))
+                sender.sendall(b"\x00\x00\x00\x07unlock\n")
+            wait_display(False)
+            press("F2")
+            wait_display(True)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sender:
+                sender.connect(str(display))
+                assert locker.poll() is None
+                subprocess.run([binary, "unlock"], env=env, capture_output=True, check=True, timeout=5)
+                wait_line(locker, "UNLOCKED")
+                assert locker.wait(timeout=5) == 0
+            assert not display.exists()
+            print("PASS: local Remote Display consent, Escape/disconnect, frame bound, independent unlock")
+
+            passive_preview = private / "display-preview.sock"
+            passive_lock = private / "display.sock"
+            preview = client("--passive-display", command="run")
+            wait_display(True, passive_preview, preview)
+            assert not endpoint.exists()
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sender:
+                sender.connect(str(passive_preview))
+                sender.sendall(b"\x00\x00\x00\x04left")
+                locker = client("--passive-display")
+                wait_line(locker, "LOCKED")
+                wait_display(True, passive_lock)
+                for frame in (b"right", b"right again"):
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as lock_sender:
+                        lock_sender.connect(str(passive_lock))
+                        lock_sender.sendall(len(frame).to_bytes(4, "big") + frame)
+                        time.sleep(0.55)  # allow acceptance and decoding
+                    time.sleep(0.3)  # allow disconnect detection
+                    assert passive_lock.exists() and locker.poll() is None
+                subprocess.run([binary, "unlock"], env=env, capture_output=True, check=True, timeout=5)
+                assert locker.wait(timeout=5) == 0
+                assert not passive_lock.exists() and passive_preview.exists()
+            preview.terminate()
+            preview.communicate(timeout=5)
+            print("PASS: separate passive receivers start automatically and accept reconnects")
+
             # Explicit selection failure must not fall through to wayland-0.
             for display in ("missing-session", str(runtime / "missing-session")):
                 failed_env = dict(env, WAYLAND_DISPLAY=display)
@@ -196,7 +324,7 @@ def main():
             # A real compositor locked event, denied competing lock, wrong
             # password stays locked, correct fixture unlocks.
             locker = client()
-            assert "desktop passphrase" in wait_line(locker, "Unlock:")
+            assert "local PIN" in wait_line(locker, "Unlock:")
             assert "outputs=2" in wait_line(locker, "LOCKED"), "expected two headless lock surfaces"
             competitor = client()
             assert competitor.wait(timeout=10) != 0, "competing lock was not denied"
@@ -207,7 +335,7 @@ def main():
             type_password(fixture)
             wait_line(locker, "UNLOCKED", timeout=60)
             assert locker.wait(timeout=5) == 0
-            print("PASS: unset WAYLAND_DISPLAY default, enrolled plain lock, wrong/correct age passphrase")
+            print("PASS: unset WAYLAND_DISPLAY default, enrolled plain lock, wrong/correct scrypt passphrase")
             # Explicit password still requires and supports the same enrollment.
             # Regress the original immediate first attempt after the previous
             # lock exits: no competitor/wrong attempt may accidentally delay it.
@@ -245,7 +373,7 @@ def main():
             locker = client("--service-fd", str(a.fileno()), pass_fds=(a.fileno(),))
             a.close()
             methods = wait_line(locker, "Unlock:")
-            assert "desktop passphrase" not in methods
+            assert "local PIN" not in methods
             wait_line(locker, "LOCKED")
             assert not endpoint.exists(), "service-only mode published a UID socket"
             assert subprocess.run([binary, "unlock"], env=env, capture_output=True).returncode != 0
@@ -261,7 +389,6 @@ def main():
             assert subprocess.run([binary, "unlock"], env=env, capture_output=True).returncode != 0
             locker = client()
             wait_line(locker, "LOCKED")
-            endpoint = private / "lock-wayland.sock"
             bad = socket.socket(socket.AF_UNIX)
             bad.connect(str(endpoint))
             bad.sendall(b"unlock\nextra")
@@ -303,7 +430,7 @@ def main():
                     assert not stdout, "invalid credential must refuse before locking"
                     client_logs[-1].seek(0)
                     stderr = client_logs[-1].read()
-                    assert ("run init first" if contents is None else "malformed age credential") in stderr
+                    assert ("run 'unlock pin' first" if contents is None else "malformed PIN hash") in stderr
                     assert not endpoint.exists(), "invalid credential must not bind unlock socket"
                 if contents is not None:
                     # Plain lock must refuse a present corrupt enrollment.
@@ -311,10 +438,10 @@ def main():
                     stdout, stderr = refused.communicate(timeout=5)
                     assert refused.returncode != 0 and not stdout
                     client_logs[-1].seek(0)
-                    assert "malformed age credential" in client_logs[-1].read()
+                    assert "malformed PIN hash" in client_logs[-1].read()
                     assert not endpoint.exists()
             credential.unlink()
-            credential.symlink_to(root / "missing.age")
+            credential.symlink_to(root / "missing.hash")
             refused = client()
             stdout, _ = refused.communicate(timeout=5)
             assert refused.returncode != 0 and not stdout

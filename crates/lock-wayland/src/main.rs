@@ -1,9 +1,7 @@
 mod activity;
-mod auth;
+use lock_common::{auth, display, mic_status};
 mod events;
-mod ipc;
-mod local;
-mod runtime;
+mod keyboard;
 mod service;
 mod settings;
 mod status;
@@ -12,6 +10,9 @@ mod wayland;
 
 use anyhow::{bail, Context, Result};
 use font8x8::UnicodeFonts;
+use kbvm::{syms, GroupIndex, Keysym, ModifierMask};
+use keyboard::KeyboardData;
+use lock_common::{local, request_unlock, runtime};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     output::{OutputHandler, OutputState},
@@ -19,7 +20,6 @@ use smithay_client_toolkit::{
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
-        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
         touch::TouchHandler,
         Capability, SeatHandler, SeatState,
@@ -28,18 +28,22 @@ use smithay_client_toolkit::{
         SessionLock, SessionLockHandler, SessionLockState, SessionLockSurface,
         SessionLockSurfaceConfigure,
     },
+    shell::{
+        xdg::{
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+            XdgShell,
+        },
+        WaylandSurface,
+    },
     shm::{raw::RawPool, Shm, ShmHandler},
 };
-use std::{
-    sync::mpsc,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 use wayland_client::{
     globals::registry_queue_init,
     protocol::{
         wl_buffer, wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface, wl_touch,
     },
-    Connection, QueueHandle,
+    Connection, Dispatch, Proxy, QueueHandle, WEnum,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -48,21 +52,25 @@ struct Screen {
     lock: SessionLockSurface,
     size: Option<(u32, u32)>,
 }
-struct Verifier {
-    attempts: mpsc::SyncSender<Zeroizing<String>>,
-    verdicts: mpsc::Receiver<bool>,
+struct Preview {
+    window: Window,
+    size: Option<(u32, u32)>,
+    closed: bool,
 }
-
-const USAGE: &str = "usage: lock-wayland init | unlock | lock | watch [--password] [--local-unlock] [--service-fd N] [--ssh-host-public-key PATH]
+const USAGE: &str = "usage: lock-wayland unlock | lock | watch [--password] [--local-unlock] [--service-fd N] [--ssh-host-public-key PATH] [--mic-state PATH] [--remote-display | --passive-display]
+       lock-wayland run [--mic-state PATH] [--remote-display | --passive-display]
+ run: preview Remote Display in an ordinary window without locking or accessing unlock credentials; press F2 to listen.
 watch: opt-in compositor idle locking; accepts lock options except --service-fd.
 LOCK_WAYLAND_IDLE_SECONDS: watch only; unset/0 disables auto-lock.
 LOCK_WAYLAND_BLANK_SECONDS: lock surface inactivity; unset/0 disables black blank.
 LOCK_WAYLAND_EVENT_SOCKET: optional absolute UNIX datagram sink (best effort).
-Default: same-UID local socket plus desktop.age passphrase if enrolled with init.
-Use `lock-wayland unlock` from an authorized session; no Wayland environment needed.
-Runtime: XDG_RUNTIME_DIR or /run/user/<effective UID>; display defaults to wayland-0.
---password: require the enrolled desktop.age passphrase alternative (enroll with init).
+Default: same-UID local socket plus enrolled local PIN/OCRA (~/.config/remote-unlock/).
+Use `unlock` from an authorized session; no Wayland environment needed.
+Approval socket: /run/user/<effective UID>/seat-local/lock.sock; display uses WAYLAND_SOCKET, WAYLAND_DISPLAY, or wayland-0 in XDG_RUNTIME_DIR.
+--password: require an enrolled local PIN or OCRA key (enroll with `unlock pin` or `unlock ocra init`).
 --service-fd N: private inherited capability only, unless --local-unlock also selects the socket.
+--remote-display: enable the local F2 option for one-way text over a separate Unix socket.
+--passive-display: automatically listen for view-only text; keep the display awake while enabled.
 Service mode reads no credential unless --password is selected; never uses disk recovery.";
 
 fn use_local_socket(service_fd: Option<i32>, local_unlock: bool) -> bool {
@@ -77,20 +85,18 @@ struct App {
     keyboards: Vec<(wl_seat::WlSeat, wl_keyboard::WlKeyboard)>,
     pointers: Vec<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
     touches: Vec<(wl_seat::WlSeat, wl_touch::WlTouch)>,
-    wake_keys: Vec<(wl_keyboard::WlKeyboard, u32)>,
     activity: activity::Activity,
     events: events::Events,
     shm: Shm,
     lock: Option<SessionLock>,
     screens: Vec<Screen>,
+    preview: Option<Preview>,
     confirmed: bool,
-    keyboard_focused: bool,
     finished: bool,
     authorized: bool,
     password: Zeroizing<String>,
-    verifier: Option<Verifier>,
-    pending: bool,
-    retry_at: Instant,
+    compose_rejected: bool,
+    verifier: Option<auth::Verifier>,
     message: &'static str,
     dirty: bool,
     capability: Option<service::Capability>,
@@ -98,6 +104,13 @@ struct App {
     host_key: String,
     ssh_hint: Vec<String>,
     status_at: Instant,
+    display_enabled: bool,
+    passive_display: bool,
+    display: Option<display::Display>,
+    display_error: bool,
+    mic_state_path: Option<std::path::PathBuf>,
+    mic_status: mic_status::MicStatus,
+    mic_status_at: Instant,
 }
 
 fn main() -> Result<()> {
@@ -105,8 +118,11 @@ fn main() -> Result<()> {
     let command = args.next().unwrap_or_else(|| "lock".into());
     let mut service_fd = None;
     let mut public_key = None;
+    let mut mic_state_path = None;
     let mut local_unlock = false;
     let mut password_mode = false;
+    let mut display_enabled = false;
+    let mut passive_display = false;
     if command == "--help" || command == "-h" {
         println!("{USAGE}");
         return Ok(());
@@ -120,6 +136,14 @@ fn main() -> Result<()> {
             password_mode = true;
             continue;
         }
+        if arg == "--remote-display" && !display_enabled {
+            display_enabled = true;
+            continue;
+        }
+        if arg == "--passive-display" && !passive_display {
+            passive_display = true;
+            continue;
+        }
         if arg == "--local-unlock" && !local_unlock {
             local_unlock = true;
             continue;
@@ -130,22 +154,32 @@ fn main() -> Result<()> {
             ));
             continue;
         }
+        if arg == "--mic-state" && mic_state_path.is_none() {
+            mic_state_path = Some(std::path::PathBuf::from(
+                args.next().context("missing mic state path")?,
+            ));
+            continue;
+        }
         if arg != "--service-fd" || service_fd.is_some() {
             bail!("{USAGE}");
         }
         service_fd = Some(args.next().context("missing service FD")?.parse::<i32>()?);
     }
+    if passive_display && display_enabled {
+        bail!("choose either --remote-display or --passive-display");
+    }
     if command == "unlock" {
-        if service_fd.is_some() || public_key.is_some() || local_unlock || password_mode {
+        if service_fd.is_some()
+            || public_key.is_some()
+            || mic_state_path.is_some()
+            || local_unlock
+            || password_mode
+            || display_enabled
+            || passive_display
+        {
             bail!("unlock does not accept options");
         }
-        return local::unlock();
-    }
-    if command == "init" {
-        if service_fd.is_some() || public_key.is_some() || local_unlock || password_mode {
-            bail!("init does not accept lock options");
-        }
-        return auth::initialize(&auth::credential_path()?);
+        return request_unlock();
     }
     if command == "watch" {
         if service_fd.is_some() {
@@ -156,39 +190,34 @@ fn main() -> Result<()> {
             std::env::args().skip(2).collect(),
         );
     }
-    if command != "lock" {
+    let preview_mode = command == "run";
+    if preview_mode
+        && (service_fd.is_some() || public_key.is_some() || local_unlock || password_mode)
+    {
+        bail!("run accepts only display options");
+    }
+    if command != "lock" && !preview_mode {
         bail!("{USAGE}");
     }
-    let settings = settings::Settings::load()?;
+    let settings = if preview_mode {
+        settings::Settings::default()
+    } else {
+        settings::Settings::load()?
+    };
     // Validate all local prerequisites before requesting the session lock.
-    let credential = if password_mode || service_fd.is_none() {
-        auth::selected(&auth::credential_path()?, password_mode)?
+    let credentials = if !preview_mode && (password_mode || service_fd.is_none()) {
+        auth::load_selected(password_mode)?
     } else {
         None
     };
-    let local = if use_local_socket(service_fd, local_unlock) {
+    let local = if !preview_mode && use_local_socket(service_fd, local_unlock) {
         Some(local::Local::bind()?)
     } else {
         None
     };
     let capability = service_fd.map(service::Capability::inherited).transpose()?;
-    let password_enabled = credential.is_some();
-    let verifier = if let Some(credential) = credential {
-        let (attempts, requests) = mpsc::sync_channel(1);
-        let (responses, verdicts) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
-            .name("desktop-age-verifier".into())
-            .spawn(move || {
-                while let Ok(password) = requests.recv() {
-                    if responses.send(auth::verify(&credential, password)).is_err() {
-                        break;
-                    }
-                }
-            })?;
-        Some(Verifier { attempts, verdicts })
-    } else {
-        None
-    };
+    let password_enabled = credentials.is_some();
+    let verifier = credentials.map(auth::Verifier::new).transpose()?;
     let mut methods = Vec::new();
     if local.is_some() {
         methods.push("same-UID local command");
@@ -196,11 +225,12 @@ fn main() -> Result<()> {
     if capability.is_some() {
         methods.push("inherited service FD");
     }
-    if verifier.is_some() {
-        methods.push("desktop passphrase");
+    if let Some(v) = &verifier {
+        methods.push(v.method_summary());
     }
-    let unlock_methods = format!("Unlock: {}", methods.join(" + "));
-    println!("{unlock_methods}");
+    if !preview_mode {
+        println!("Unlock: {}", methods.join(" + "));
+    }
     let conn = wayland::connect()?;
     let (globals, event_queue) = registry_queue_init(&conn)?;
     let qh = event_queue.handle();
@@ -213,20 +243,18 @@ fn main() -> Result<()> {
         keyboards: Vec::new(),
         pointers: Vec::new(),
         touches: Vec::new(),
-        wake_keys: Vec::new(),
         activity: activity::Activity::new(settings.blank),
         events: events::Events::new(settings.events),
         shm: Shm::bind(&globals, &qh)?,
         lock: None,
         screens: Vec::new(),
+        preview: None,
         confirmed: false,
-        keyboard_focused: false,
         finished: false,
         authorized: false,
         password: Zeroizing::new(String::with_capacity(1024)),
+        compose_rejected: false,
         verifier,
-        pending: false,
-        retry_at: Instant::now(),
         message: if password_enabled {
             "Press Enter to unlock"
         } else {
@@ -235,10 +263,55 @@ fn main() -> Result<()> {
         dirty: false,
         capability,
         local,
-        host_key: status::fingerprint(public_key.as_deref()),
-        ssh_hint: status::ssh_hint(),
+        host_key: if preview_mode {
+            String::new()
+        } else {
+            status::fingerprint(public_key.as_deref())
+        },
+        ssh_hint: if preview_mode {
+            Vec::new()
+        } else {
+            status::ssh_hint()
+        },
         status_at: Instant::now(),
+        display_enabled: display_enabled || passive_display || preview_mode,
+        passive_display,
+        display: None,
+        display_error: false,
+        mic_status: mic_status::read(mic_state_path.as_deref()),
+        mic_state_path,
+        mic_status_at: Instant::now(),
     };
+    if preview_mode {
+        let shell = XdgShell::bind(&globals, &qh)?;
+        let window = shell.create_window(
+            app.compositor.create_surface(&qh),
+            WindowDecorations::RequestServer,
+            &qh,
+        );
+        window.set_title("Remote Display preview (no session lock)");
+        window.set_app_id("lock-wayland-preview");
+        window.set_min_size(Some((400, 240)));
+        window.commit();
+        app.preview = Some(Preview {
+            window,
+            size: None,
+            closed: false,
+        });
+        if passive_display {
+            app.open_display();
+        }
+        WaylandSource::new(conn.clone(), event_queue).insert(event_loop.handle())?;
+        loop {
+            event_loop.dispatch(Duration::from_millis(30), &mut app)?;
+            if app.preview.as_ref().is_some_and(|preview| preview.closed) {
+                return Ok(());
+            }
+            app.refresh_mic_status();
+            app.update_display(&qh)?;
+            conn.flush()?;
+        }
+    }
     let lock_state = SessionLockState::new(&globals, &qh);
     app.lock = Some(
         lock_state
@@ -256,27 +329,30 @@ fn main() -> Result<()> {
         if app.finished {
             bail!("compositor denied or terminated this lock");
         }
-        match app.verifier.as_ref().map(|v| v.verdicts.try_recv()) {
-            Some(Ok(accepted)) => {
-                println!("{}", if accepted { "ACCEPTED" } else { "REJECTED" });
-                app.pending = false;
-                if accepted && app.confirmed {
-                    app.authorized = true;
+        if let Some(verifier) = &mut app.verifier {
+            match verifier.tick(Instant::now()) {
+                auth::Verdict::Accepted => {
+                    println!("ACCEPTED");
+                    if app.confirmed {
+                        app.authorized = true;
+                    }
+                    app.message = "Accepted";
+                    app.dirty = true;
                 }
-                app.message = if accepted {
-                    "Accepted"
-                } else {
-                    "Not accepted; try again"
-                };
-                app.retry_at = Instant::now() + Duration::from_secs(1);
-                app.dirty = true;
+                auth::Verdict::Rejected => {
+                    println!("REJECTED");
+                    app.message = "Not accepted; try again";
+                    app.dirty = true;
+                }
+                auth::Verdict::Redraw => {
+                    app.dirty = true;
+                }
+                auth::Verdict::Unavailable => {
+                    app.message = "Verifier unavailable; session remains locked";
+                    app.dirty = true;
+                }
+                auth::Verdict::Idle | auth::Verdict::Pending => {}
             }
-            Some(Err(mpsc::TryRecvError::Disconnected)) => {
-                app.pending = true;
-                app.message = "Verifier unavailable; session remains locked";
-                app.dirty = true;
-            }
-            Some(Err(mpsc::TryRecvError::Empty)) | None => {}
         }
         if let Some(cap) = &mut app.capability {
             if cap.poll(app.confirmed) {
@@ -295,6 +371,9 @@ fn main() -> Result<()> {
         }
         if app.confirmed && app.authorized {
             app.password.zeroize();
+            if let Some(verifier) = &mut app.verifier {
+                verifier.reset_throttle();
+            }
             app.lock.as_ref().context("missing active lock")?.unlock();
             conn.flush()?;
             conn.roundtrip()?;
@@ -302,20 +381,54 @@ fn main() -> Result<()> {
             app.events.send("unlocked");
             return Ok(());
         }
-        if app.activity.tick(Instant::now()) {
-            app.password.zeroize();
+        if !app.display.as_ref().is_some_and(display::Display::passive)
+            && app.activity.tick(Instant::now())
+        {
+            app.clear_input();
+            app.close_display();
             app.dirty = true;
             println!("BLANKED black lock surfaces");
         }
-        if app.dirty {
-            app.draw(&qh)?;
-            app.dirty = false;
-        }
+        app.refresh_mic_status();
+        app.update_display(&qh)?;
         conn.flush()?;
     }
 }
 
 impl App {
+    fn refresh_mic_status(&mut self) {
+        if self.mic_status_at.elapsed() < Duration::from_millis(250) {
+            return;
+        }
+        self.mic_status_at = Instant::now();
+        let next = mic_status::read(self.mic_state_path.as_deref());
+        if next != self.mic_status {
+            self.mic_status = next;
+            self.dirty = true;
+        }
+    }
+
+    fn update_display(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
+        match self.display.as_mut().map(|d| d.poll(Instant::now())) {
+            Some(display::Update::Close) => self.close_display(),
+            Some(display::Update::Redraw) => self.dirty = true,
+            Some(display::Update::Unchanged) | None => {}
+        }
+        if self.dirty {
+            self.draw(qh)?;
+            self.dirty = false;
+        }
+        Ok(())
+    }
+
+    fn owns_surface(&self, surface: &wl_surface::WlSurface) -> bool {
+        self.screens.iter().any(|s| s.lock.wl_surface() == surface)
+            || self
+                .preview
+                .as_ref()
+                .is_some_and(|p| p.window.wl_surface() == surface)
+    }
+
     fn input(&mut self) -> bool {
         let (wake, first) = self.activity.input(Instant::now());
         if first {
@@ -341,122 +454,386 @@ impl App {
             });
         }
     }
-    fn key(&mut self, mut event: KeyEvent) {
-        if !self.confirmed || self.pending || self.verifier.is_none() {
-            if let Some(s) = &mut event.utf8 {
-                s.zeroize();
-            }
+    fn auth_busy(&self) -> bool {
+        self.verifier
+            .as_ref()
+            .is_some_and(|v| v.is_pending() || v.is_unavailable())
+    }
+    fn key(&mut self, symbol: Keysym, character: Option<char>) {
+        if !self.confirmed && self.preview.is_none() {
             return;
         }
-        match event.keysym {
-            Keysym::Return | Keysym::KP_Enter => {
-                if !self.password.is_empty() && Instant::now() >= self.retry_at {
-                    let password = std::mem::replace(
-                        &mut self.password,
-                        Zeroizing::new(String::with_capacity(1024)),
-                    );
-                    if self
-                        .verifier
-                        .as_ref()
-                        .is_some_and(|v| v.attempts.try_send(password).is_ok())
-                    {
-                        self.pending = true;
-                        self.message = "Checking...";
-                    } else {
-                        self.message = "Verifier unavailable";
+        if symbol == syms::Escape
+            && (self.display.is_some() || (self.preview.is_some() && self.display_error))
+        {
+            self.close_display();
+            return;
+        }
+        if symbol == syms::F2 && self.display_enabled {
+            self.open_display();
+            return;
+        }
+        if self.preview.is_some()
+            || self.display.is_some()
+            || self.auth_busy()
+            || self.verifier.is_none()
+        {
+            return;
+        }
+        if symbol == syms::Escape {
+            self.clear_input();
+            self.dirty = true;
+            return;
+        }
+        if self.compose_rejected {
+            return;
+        }
+        if keyboard::requires_compose(symbol) {
+            self.password.zeroize();
+            self.compose_rejected = true;
+            self.message = "Compose unsupported; press Escape to retry";
+            self.dirty = true;
+            return;
+        }
+        match symbol {
+            syms::Return | syms::KP_Enter => {
+                if !self.password.is_empty() {
+                    let now = Instant::now();
+                    if let Some(verifier) = &mut self.verifier {
+                        if !verifier.can_submit(now) {
+                            self.message = "Wait before retrying";
+                            self.dirty = true;
+                            return;
+                        }
+                        let password = std::mem::replace(
+                            &mut self.password,
+                            Zeroizing::new(String::with_capacity(1024)),
+                        );
+                        match verifier.submit(password, now) {
+                            auth::SubmitOutcome::Accepted => {
+                                println!("ACCEPTED");
+                                if self.confirmed {
+                                    self.authorized = true;
+                                }
+                                self.message = "Accepted";
+                            }
+                            auth::SubmitOutcome::Pending => {
+                                self.message = "Checking...";
+                            }
+                            auth::SubmitOutcome::Rejected => {
+                                println!("REJECTED");
+                                self.message = "Not accepted; try again";
+                            }
+                            auth::SubmitOutcome::Blocked => {
+                                self.message = "Wait before retrying";
+                            }
+                            auth::SubmitOutcome::Unavailable => {
+                                self.message = "Verifier unavailable; session remains locked";
+                            }
+                        }
                     }
                 }
             }
-            Keysym::Escape => self.password.zeroize(),
-            Keysym::BackSpace => {
+            syms::BackSpace => {
                 if let Some((index, _)) = self.password.char_indices().next_back() {
                     let shorter = Zeroizing::new(self.password[..index].to_owned());
                     self.password = shorter; // old allocation is zeroized on drop
                 }
             }
             _ => {
-                if let Some(text) = &event.utf8 {
-                    if !text.chars().any(char::is_control)
-                        && self.password.len() + text.len() <= 1024
+                if let Some(character) = character {
+                    if !character.is_control() && self.password.len() + character.len_utf8() <= 1024
                     {
-                        self.password.push_str(text);
+                        self.password.push(character);
                     }
                 }
             }
-        }
-        if let Some(s) = &mut event.utf8 {
-            s.zeroize();
         }
         self.dirty = true;
     }
+    fn open_display(&mut self) {
+        if (!self.confirmed && self.preview.is_none())
+            || !self.display_enabled
+            || self.display.is_some()
+            || self.auth_busy()
+        {
+            return;
+        }
+        self.clear_input();
+        self.display_error = false;
+        let mode = match (self.passive_display, self.preview.is_some()) {
+            (true, true) => display::Mode::PassivePreview,
+            (true, false) => display::Mode::Passive,
+            (false, true) => display::Mode::Preview,
+            (false, false) => display::Mode::Lock,
+        };
+        match display::Display::bind(mode) {
+            Ok(display) => self.display = Some(display),
+            Err(err) => {
+                eprintln!("Remote Display unavailable: {err:#}");
+                self.display_error = true;
+            }
+        }
+        self.dirty = true;
+    }
+    fn close_display(&mut self) {
+        self.display = None;
+        self.display_error = false;
+        self.dirty = true;
+    }
+    fn select_tab(&mut self, surface: &wl_surface::WlSurface, (x, y): (f64, f64)) {
+        if !self.owns_surface(surface) || !(0.0..40.0).contains(&y) {
+            return;
+        }
+        if (0.0..144.0).contains(&x) && (self.display.is_some() || self.display_error) {
+            self.close_display();
+        } else if (144.0..480.0).contains(&x) {
+            self.open_display();
+        }
+    }
+    fn clear_input(&mut self) {
+        self.password.zeroize();
+        if std::mem::take(&mut self.compose_rejected) {
+            self.message = "Press Enter to unlock";
+        }
+    }
     fn draw(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
+        if let Some(preview) = &self.preview {
+            if let Some((w, h)) = preview.size {
+                self.draw_surface(qh, preview.window.wl_surface(), w, h, true)?;
+            }
+            return Ok(());
+        }
         for screen in &self.screens {
             let Some((w, h)) = screen.size else { continue };
-            let bytes = u64::from(w) * u64::from(h) * 4;
-            if w == 0
-                || h == 0
-                || w > i32::MAX as u32 / 4
-                || h > i32::MAX as u32
-                || bytes > 256 * 1024 * 1024
-            {
-                bail!("unusable lock surface dimensions");
-            }
-            let mut pool = RawPool::new(bytes as usize, &self.shm)?;
-            let canvas = pool.mmap();
-            for pixel in canvas.chunks_exact_mut(4) {
-                let color = if self.activity.blanked {
-                    0xff000000u32
-                } else {
-                    0xff14202au32
-                };
-                pixel.copy_from_slice(&color.to_ne_bytes());
-            }
-            if !self.activity.blanked {
-                let title = if self.confirmed {
-                    "DESKTOP LOCKED"
-                } else {
-                    "LOCKING..."
-                };
-                text(canvas, w, h, 32, 40, title);
-                text(canvas, w, h, 32, 80, self.message);
-                if self.verifier.is_some() {
-                    text(canvas, w, h, 32, 120, "Password");
-                    // Blank until input; fixed indicator never reveals its length.
-                    text(
-                        canvas,
-                        w,
-                        h,
-                        192,
-                        120,
-                        status::password_indicator(self.password.is_empty()),
-                    );
-                }
-                if self.local.is_some() {
-                    text(canvas, w, h, 32, 176, "Unlock over SSH:");
-                    for (index, line) in self.ssh_hint.iter().enumerate() {
-                        text(canvas, w, h, 32, 208 + index as u32 * 24, line);
-                    }
-                } else if self.capability.is_some() {
-                    text(canvas, w, h, 32, 176, "Unlock through your session service");
-                }
-                text(canvas, w, h, 32, 288, &self.host_key);
-            }
-            let buffer = pool.create_buffer(
-                0,
-                w as i32,
-                h as i32,
-                w as i32 * 4,
-                wl_shm::Format::Argb8888,
-                (),
-                qh,
-            );
-            let surface = screen.lock.wl_surface();
-            surface.attach(Some(&buffer), 0, 0);
-            surface.damage_buffer(0, 0, w as i32, h as i32);
-            surface.commit();
-            buffer.destroy();
+            self.draw_surface(qh, screen.lock.wl_surface(), w, h, false)?;
         }
         Ok(())
+    }
+
+    fn draw_surface(
+        &self,
+        qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
+        w: u32,
+        h: u32,
+        preview: bool,
+    ) -> Result<()> {
+        if w == 0
+            || h == 0
+            || w > i32::MAX as u32 / 4
+            || h > i32::MAX as u32
+            || u64::from(w) * u64::from(h) > 64 * 1024 * 1024
+        {
+            bail!("unusable surface dimensions");
+        }
+        let bytes = u64::from(w) * u64::from(h) * 4;
+        let mut pool = RawPool::new(bytes as usize, &self.shm)?;
+        let canvas = pool.mmap();
+        for pixel in canvas.chunks_exact_mut(4) {
+            let color = if self.activity.blanked {
+                0xff000000u32
+            } else {
+                0xff14202au32
+            };
+            pixel.copy_from_slice(&color.to_ne_bytes());
+        }
+        if !self.activity.blanked {
+            fill_rows(canvas, w, h, 0, 40, 0xff243c50);
+            text(
+                canvas,
+                w,
+                h,
+                16,
+                12,
+                if preview { "Back" } else { "Unlock" },
+            );
+            if self.display_enabled {
+                text(canvas, w, h, 144, 12, "F2 Remote Display");
+            }
+            draw_mic_badge(canvas, w, h, &self.mic_status);
+        }
+        if preview {
+            if let Some(display) = &self.display {
+                draw_display(canvas, w, h, display, "PREVIEW (NO SESSION LOCK)");
+            } else {
+                text(canvas, w, h, 16, 56, "PREVIEW (NO SESSION LOCK)");
+                text(
+                    canvas,
+                    w,
+                    h,
+                    32,
+                    80,
+                    if self.display_error {
+                        "Receiver unavailable"
+                    } else {
+                        "F2 to open receiver"
+                    },
+                );
+            }
+        } else if !self.activity.blanked && self.display.is_none() {
+            let title = if self.confirmed {
+                "DESKTOP LOCKED"
+            } else {
+                "LOCKING..."
+            };
+            text(canvas, w, h, 32, 56, title);
+            text(
+                canvas,
+                w,
+                h,
+                32,
+                80,
+                if self.display_error {
+                    "Remote Display unavailable; still locked"
+                } else {
+                    self.message
+                },
+            );
+            if let Some(verifier) = &self.verifier {
+                if let Some(challenge) = verifier.challenge() {
+                    text(canvas, w, h, 32, 104, &format!("OCRA: {challenge}"));
+                }
+                text(canvas, w, h, 32, 128, verifier.prompt_label());
+                // Blank until input; fixed indicator never reveals its length.
+                text(
+                    canvas,
+                    w,
+                    h,
+                    240,
+                    128,
+                    status::password_indicator(self.password.is_empty()),
+                );
+            }
+            if self.local.is_some() {
+                text(canvas, w, h, 32, 176, "Unlock over SSH:");
+                for (index, line) in self.ssh_hint.iter().enumerate() {
+                    text(canvas, w, h, 32, 208 + index as u32 * 24, line);
+                }
+            } else if self.capability.is_some() {
+                text(canvas, w, h, 32, 176, "Unlock through your session service");
+            }
+            text(canvas, w, h, 32, 288, &self.host_key);
+        } else if !self.activity.blanked {
+            if let Some(display) = &self.display {
+                draw_display(canvas, w, h, display, "LOCKED | Esc: back");
+            }
+        }
+        let buffer = pool.create_buffer(
+            0,
+            w as i32,
+            h as i32,
+            w as i32 * 4,
+            wl_shm::Format::Argb8888,
+            (),
+            qh,
+        );
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, w as i32, h as i32);
+        surface.commit();
+        buffer.destroy();
+        Ok(())
+    }
+}
+
+fn fill_rows(canvas: &mut [u8], w: u32, h: u32, start: u32, end: u32, color: u32) {
+    let row = w as usize * 4;
+    for pixel in canvas[start.min(h) as usize * row..end.min(h) as usize * row].chunks_exact_mut(4)
+    {
+        pixel.copy_from_slice(&color.to_ne_bytes());
+    }
+}
+
+fn fill_rect(canvas: &mut [u8], w: u32, h: u32, x0: u32, y0: u32, x1: u32, y1: u32, color: u32) {
+    let x0 = x0.min(w);
+    let x1 = x1.min(w);
+    for y in y0.min(h)..y1.min(h) {
+        let row_start = (y as usize * w as usize + x0 as usize) * 4;
+        let row_end = (y as usize * w as usize + x1 as usize) * 4;
+        for pixel in canvas[row_start..row_end].chunks_exact_mut(4) {
+            pixel.copy_from_slice(&color.to_ne_bytes());
+        }
+    }
+}
+
+fn draw_mic_badge(canvas: &mut [u8], w: u32, h: u32, status: &mic_status::MicStatus) {
+    let bg = match status.state {
+        mic_status::MicState::Off => return,
+        mic_status::MicState::Armed => 0xff8a5a10u32,
+        mic_status::MicState::InUse => 0xffb82424u32,
+    };
+    let Some(full) = status.badge_text() else {
+        return;
+    };
+    let Some(compact) = status.compact_badge_text() else {
+        return;
+    };
+    let full_w = full.len() as u32 * 16 + 24;
+    let compact_w = compact.len() as u32 * 16 + 24;
+    let (label, badge_w) = if w >= 420 + full_w + 16 {
+        (full.as_str(), full_w)
+    } else if w >= badge_min_width(compact_w) {
+        (compact, compact_w)
+    } else {
+        return;
+    };
+    let x = w.saturating_sub(badge_w + 8);
+    fill_rect(canvas, w, h, x, 4, x + badge_w, 36, bg);
+    text(canvas, w, h, x + 12, 12, label);
+}
+
+fn badge_min_width(badge_w: u32) -> u32 {
+    badge_w + 16
+}
+
+const CONTENT_Y: u32 = 176;
+
+fn draw_display(canvas: &mut [u8], w: u32, h: u32, display: &display::Display, title: &str) {
+    text(canvas, w, h, 16, 48, title);
+    text(
+        canvas,
+        w,
+        h,
+        16,
+        72,
+        if display.connected() {
+            "Connected | view only"
+        } else if display.passive() {
+            "Waiting for SSH sender | view only"
+        } else {
+            "Waiting for SSH sender (30s)"
+        },
+    );
+    let url_width = ((w.saturating_sub(32) / 16) as usize).clamp(1, 120);
+    for (i, part) in display.url.as_bytes().chunks(url_width).take(3).enumerate() {
+        // bind() permits ASCII only; splitting does not break code points.
+        if let Ok(part) = std::str::from_utf8(part) {
+            text(canvas, w, h, 16, 96 + i as u32 * 16, part);
+        }
+    }
+    text(canvas, w, h, 16, 150, "UNTRUSTED REMOTE TEXT");
+    draw_display_content(canvas, w, h, &display.text);
+}
+
+fn draw_display_content(canvas: &mut [u8], w: u32, h: u32, content: &str) {
+    if h <= CONTENT_Y {
+        return;
+    }
+    fill_rows(canvas, w, h, CONTENT_Y, h, 0xff0a1118);
+    let body = &mut canvas[CONTENT_Y as usize * w as usize * 4..];
+    let height = h - CONTENT_Y;
+    let rows = (height.saturating_sub(8) / 16).min(32) as usize;
+    let cols = (w.saturating_sub(32) / 16).min(120) as usize;
+    for (i, line) in content.split('\n').take(rows).enumerate() {
+        // Decoder output is ASCII; clip at a byte/character boundary.
+        text(
+            body,
+            w,
+            height,
+            16,
+            8 + i as u32 * 16,
+            line.get(..line.len().min(cols)).unwrap_or_default(),
+        );
     }
 }
 fn text(canvas: &mut [u8], w: u32, h: u32, x: u32, y: u32, value: &str) {
@@ -497,10 +874,17 @@ impl SessionLockHandler for App {
         }
         self.confirmed = true;
         self.activity.confirmed(Instant::now());
+        if self.passive_display {
+            self.open_display();
+        }
         self.events.send("locked");
         self.dirty = true;
         println!("LOCKED outputs={}", self.screens.len());
-        if self.keyboard_focused {
+        if self.keyboards.iter().any(|(_, keyboard)| {
+            keyboard
+                .data::<KeyboardData>()
+                .is_some_and(|data| data.lock().unwrap().focused)
+        }) {
             println!("INPUT_READY");
         }
     }
@@ -521,6 +905,32 @@ impl SessionLockHandler for App {
             .find(|s| s.lock.wl_surface() == surface.wl_surface())
         {
             s.size = Some(config.new_size);
+            self.dirty = true;
+        }
+    }
+}
+impl WindowHandler for App {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        if let Some(preview) = &mut self.preview {
+            preview.closed = true;
+            self.close_display();
+        }
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &Window,
+        config: WindowConfigure,
+        _: u32,
+    ) {
+        if let Some(preview) = &mut self.preview {
+            let (w, h) = preview.size.unwrap_or((800, 480));
+            preview.size = Some((
+                config.new_size.0.map_or(w, |size| size.get()),
+                config.new_size.1.map_or(h, |size| size.get()),
+            ));
             self.dirty = true;
         }
     }
@@ -555,13 +965,8 @@ impl SeatHandler for App {
         cap: Capability,
     ) {
         if cap == Capability::Keyboard && !self.keyboards.iter().any(|(s, _)| *s == seat) {
-            match self.seats.get_keyboard(qh, &seat, None) {
-                Ok(k) => self.keyboards.push((seat.clone(), k)),
-                Err(_) => {
-                    self.message = "Keyboard unavailable";
-                    self.dirty = true;
-                }
-            }
+            let keyboard = seat.get_keyboard(qh, KeyboardData::default());
+            self.keyboards.push((seat.clone(), keyboard));
         }
         if cap == Capability::Pointer && !self.pointers.iter().any(|(s, _)| *s == seat) {
             if let Ok(pointer) = self.seats.get_pointer(qh, &seat) {
@@ -619,119 +1024,103 @@ impl App {
         });
     }
     fn remove_keyboard(&mut self, seat: &wl_seat::WlSeat) {
-        self.keyboard_focused = false;
         self.keyboards.retain(|(s, k)| {
             if s == seat {
-                self.wake_keys.retain(|(keyboard, _)| keyboard != k);
-                k.release();
+                if k.version() >= 3 {
+                    k.release();
+                }
                 false
             } else {
                 true
             }
         });
-        self.password.zeroize();
+        self.clear_input();
         self.dirty = true;
     }
 }
-impl KeyboardHandler for App {
-    fn enter(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: &wl_surface::WlSurface,
-        _: u32,
-        _: &[u32],
-        _: &[Keysym],
-    ) {
-        self.keyboard_focused = true;
-        // Lock confirmation alone does not mean the seat has delivered focus.
-        // This status is readiness only, never an authorization decision.
-        if self.confirmed {
-            println!("INPUT_READY");
-        }
-    }
-    fn leave(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: &wl_surface::WlSurface,
-        _: u32,
-    ) {
-        self.keyboard_focused = false;
-        self.password.zeroize();
-        self.dirty = true;
-    }
-    fn press_key(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
+impl Dispatch<wl_keyboard::WlKeyboard, KeyboardData> for App {
+    fn event(
+        app: &mut Self,
         keyboard: &wl_keyboard::WlKeyboard,
-        _: u32,
-        mut event: KeyEvent,
+        event: wl_keyboard::Event,
+        data: &KeyboardData,
+        _: &Connection,
+        _: &QueueHandle<Self>,
     ) {
-        if self.input() {
-            self.wake_keys.push((keyboard.clone(), event.raw_code));
-            if let Some(s) = &mut event.utf8 {
-                s.zeroize();
-            }
+        use wl_keyboard::{Event, KeyState, KeymapFormat};
+
+        // Ignore queued events from a removed seat/keyboard.
+        if !app.keyboards.iter().any(|(_, k)| k == keyboard) {
             return;
         }
-        self.key(event);
-    }
-    fn repeat_key(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        keyboard: &wl_keyboard::WlKeyboard,
-        _: u32,
-        mut event: KeyEvent,
-    ) {
-        if self
-            .wake_keys
-            .iter()
-            .any(|(k, code)| k == keyboard && *code == event.raw_code)
-        {
-            if let Some(s) = &mut event.utf8 {
-                s.zeroize();
+        let mut data = data.lock().unwrap();
+        match event {
+            Event::Keymap { format, fd, size } => {
+                data.keymap = if (app.verifier.is_some() || app.display_enabled)
+                    && format == WEnum::Value(KeymapFormat::XkbV1)
+                {
+                    keyboard::read_keymap(fd, size)
+                } else {
+                    None
+                };
+                if app.verifier.is_some() {
+                    if data.keymap.is_none() {
+                        app.clear_input();
+                        app.message = "Keyboard layout unavailable; use another unlock method";
+                    } else if app.password.is_empty() && !app.auth_busy() && !app.compose_rejected {
+                        app.message = "Press Enter to unlock";
+                    }
+                    app.dirty = true;
+                }
             }
-            return;
-        }
-        if self.input() {
-            self.wake_keys.push((keyboard.clone(), event.raw_code));
-            if let Some(s) = &mut event.utf8 {
-                s.zeroize();
+            Event::Enter { surface, .. } => {
+                data.focused = app.owns_surface(&surface);
+                data.modifiers = None;
+                if app.confirmed && data.focused {
+                    println!("INPUT_READY");
+                } else if app.preview.is_some() && data.focused {
+                    println!("PREVIEW_INPUT_READY");
+                }
             }
-            return;
+            Event::Leave { .. } => {
+                data.focused = false;
+                data.modifiers = None;
+                app.clear_input();
+                app.dirty = true;
+            }
+            Event::Modifiers {
+                mods_depressed,
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => {
+                data.modifiers = Some((
+                    GroupIndex(group),
+                    ModifierMask(mods_depressed | mods_latched | mods_locked),
+                ));
+            }
+            Event::Key {
+                key,
+                state: WEnum::Value(KeyState::Pressed),
+                ..
+            } if data.focused => {
+                // The first press wakes only. No repeat is generated, and
+                // compositor-generated repeat states are ignored.
+                if !app.input() {
+                    if let Some((symbol, character)) = data.lookup(key) {
+                        app.key(symbol, character);
+                    }
+                }
+            }
+            Event::Key {
+                state: WEnum::Value(KeyState::Released),
+                ..
+            } if data.focused => {
+                app.input();
+            }
+            _ => {}
         }
-        self.key(event);
-    }
-    fn release_key(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        keyboard: &wl_keyboard::WlKeyboard,
-        _: u32,
-        mut event: KeyEvent,
-    ) {
-        self.input();
-        self.wake_keys
-            .retain(|(k, code)| k != keyboard || *code != event.raw_code);
-        if let Some(s) = &mut event.utf8 {
-            s.zeroize();
-        }
-    }
-    fn update_modifiers(
-        &mut self,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-        _: &wl_keyboard::WlKeyboard,
-        _: u32,
-        _: Modifiers,
-        _: RawModifiers,
-        _: u32,
-    ) {
     }
 }
 impl PointerHandler for App {
@@ -748,7 +1137,14 @@ impl PointerHandler for App {
                 PointerEventKind::Enter { .. } | PointerEventKind::Leave { .. }
             )
         }) {
-            self.input();
+            let woke = self.input();
+            if !woke {
+                for event in events {
+                    if matches!(event.kind, PointerEventKind::Press { button: 0x110, .. }) {
+                        self.select_tab(&event.surface, event.position);
+                    }
+                }
+            }
         }
     }
 }
@@ -760,11 +1156,13 @@ impl TouchHandler for App {
         _: &wl_touch::WlTouch,
         _: u32,
         _: u32,
-        _: wl_surface::WlSurface,
+        surface: wl_surface::WlSurface,
         _: i32,
-        _: (f64, f64),
+        position: (f64, f64),
     ) {
-        self.input();
+        if !self.input() {
+            self.select_tab(&surface, position);
+        }
     }
     fn up(
         &mut self,
@@ -858,8 +1256,9 @@ impl ShmHandler for App {
 smithay_client_toolkit::delegate_compositor!(App);
 smithay_client_toolkit::delegate_output!(App);
 smithay_client_toolkit::delegate_session_lock!(App);
+smithay_client_toolkit::delegate_xdg_shell!(App);
+smithay_client_toolkit::delegate_xdg_window!(App);
 smithay_client_toolkit::delegate_seat!(App);
-smithay_client_toolkit::delegate_keyboard!(App);
 smithay_client_toolkit::delegate_pointer!(App);
 smithay_client_toolkit::delegate_touch!(App);
 smithay_client_toolkit::delegate_shm!(App);
@@ -876,5 +1275,64 @@ mod tests {
         assert!(use_local_socket(None, true));
         assert!(!use_local_socket(Some(3), false));
         assert!(use_local_socket(Some(3), true));
+    }
+
+    #[test]
+    fn remote_content_cannot_write_into_local_chrome() {
+        let w = 96;
+        let h = CONTENT_Y + 40;
+        let mut canvas = vec![0x55; (w * h * 4) as usize];
+        let content = "REMOTE".repeat(100) + &"\nMORE".repeat(40);
+        let boundary = (w * CONTENT_Y * 4) as usize;
+        draw_display_content(&mut canvas, w, h, &content);
+        assert!(canvas[..boundary].iter().all(|&b| b == 0x55));
+        assert!(canvas[boundary..]
+            .chunks_exact(4)
+            .any(|pixel| pixel == 0xffe0e8f0u32.to_ne_bytes()));
+        let mut small_canvas = vec![0x55; boundary];
+        draw_display_content(&mut small_canvas, w, CONTENT_Y, &content);
+        assert!(small_canvas.iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn mic_badge_renders_only_inside_top_chrome() {
+        let w = 960;
+        let h = 80;
+        let base = vec![0x11; (w * h * 4) as usize];
+
+        let mut off_canvas = base.clone();
+        draw_mic_badge(&mut off_canvas, w, h, &mic_status::MicStatus::off());
+        assert_eq!(off_canvas, base);
+
+        let mut armed_canvas = base.clone();
+        draw_mic_badge(
+            &mut armed_canvas,
+            w,
+            h,
+            &mic_status::MicStatus {
+                state: mic_status::MicState::Armed,
+                label: Some("kitchen".into()),
+            },
+        );
+        let top_boundary = (w * 40 * 4) as usize;
+        assert!(armed_canvas[..top_boundary]
+            .chunks_exact(4)
+            .any(|px| px == 0xff8a5a10u32.to_ne_bytes()));
+        assert!(armed_canvas[top_boundary..].iter().all(|&b| b == 0x11));
+
+        let mut active_canvas = base;
+        draw_mic_badge(
+            &mut active_canvas,
+            w,
+            h,
+            &mic_status::MicStatus {
+                state: mic_status::MicState::InUse,
+                label: Some("headset".into()),
+            },
+        );
+        assert!(active_canvas[..top_boundary]
+            .chunks_exact(4)
+            .any(|px| px == 0xffb82424u32.to_ne_bytes()));
+        assert!(active_canvas[top_boundary..].iter().all(|&b| b == 0x11));
     }
 }

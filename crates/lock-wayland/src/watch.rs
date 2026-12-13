@@ -160,8 +160,8 @@ pub fn run(settings: crate::settings::Settings, options: Vec<String>) -> Result<
             manual_active = present;
         }
         if app.idle && child.is_none() {
-            // Manual default locks own the same private endpoint. Do not
-            // disturb them or count their old idle interval after unlock.
+            // The shared local endpoint may be owned by a manual Wayland or
+            // console locker. Do not disturb its owner or keep the old idle interval.
             if manual_active {
                 conn.flush()?;
                 continue;

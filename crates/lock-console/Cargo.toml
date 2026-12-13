@@ -1,0 +1,12 @@
+[package]
+name = "lock-console"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+
+[dependencies]
+anyhow = "1"
+libc = "0.2"
+lock-common = { path = "../lock-common" }
+zeroize = "1"

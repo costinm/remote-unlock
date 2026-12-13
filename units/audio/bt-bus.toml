@@ -1,0 +1,12 @@
+[Service]
+Type = "notify"
+ExecStart = "/opt/remote-unlock/bin/bt-bus --allow-group audio"
+SupplementaryGroups = ["audio"]
+NoNewPrivileges = true
+CapabilityBoundingSet = []
+
+[Socket]
+Accept = false
+SocketMode = 0o660
+SocketGroup = "audio"
+ListenStream = "/run/mesh/bt-bus.sock"

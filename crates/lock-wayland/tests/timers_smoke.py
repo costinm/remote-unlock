@@ -10,17 +10,16 @@ import sys
 import tempfile
 import time
 
-from smoke import wait_line
+from smoke import test_runtime, wait_line
 
 
 def main():
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     for tool in ("labwc", "wtype"):
         assert shutil.which(tool), f"missing {tool}; use standalone nix develop"
-    with tempfile.TemporaryDirectory(prefix="lock-wayland-timers-", dir="/tmp/opencode") as tmp:
+    with tempfile.TemporaryDirectory(prefix="lock-wayland-timers-") as tmp:
         root = Path(tmp)
-        runtime = root / "runtime"
-        runtime.mkdir(mode=0o700)
+        runtime = test_runtime()
         config = root / "labwc"
         config.mkdir()
         for name in ("autostart", "environment", "shutdown"):
@@ -66,7 +65,7 @@ def main():
                     result = subprocess.run([binary, "watch"], env=disabled,
                                             capture_output=True, timeout=5)
                     assert result.returncode == 0 and b"WATCH disabled" in result.stdout
-                    assert not (runtime / "lock-wayland").exists()
+                    assert not (runtime / "seat-local").exists()
                 inherited = subprocess.run([binary, "watch"],
                     env=dict(enabled, WAYLAND_SOCKET="999999"), capture_output=True, timeout=5)
                 assert inherited.returncode != 0 and b"requires a named" in inherited.stderr
@@ -108,7 +107,7 @@ def main():
                 # Killing watcher must NOT kill its active lock child.
                 watch.terminate()
                 watch.wait(timeout=5)
-                endpoint = runtime / "lock-wayland/lock-wayland.sock"
+                endpoint = runtime / "seat-local" / "lock.sock"
                 assert endpoint.is_socket()
                 unlock()
                 event("unlocked")

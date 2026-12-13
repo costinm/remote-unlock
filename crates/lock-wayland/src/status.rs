@@ -87,46 +87,23 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
-fn command(user: &str, host: &str, runtime: &Path, uid: u32) -> Option<Vec<String>> {
-    let runtime = runtime.to_str()?;
-    if user.is_empty()
-        || user.chars().any(char::is_control)
-        || runtime.chars().any(char::is_control)
-    {
+fn command(user: &str, host: &str) -> Option<String> {
+    if user.is_empty() || user.chars().any(char::is_control) {
         return None;
     }
-    let mut remote = String::new();
-    if runtime != format!("/run/user/{uid}") {
-        remote = format!("XDG_RUNTIME_DIR={} ", quote(runtime));
-    }
-    remote.push_str("~/.nix-profile/bin/lock-wayland unlock");
-    // ssh accepts an unbracketed IPv6 literal as its separate destination argument.
-    Some(vec![
-        format!("ssh -l {} -- {} \\", quote(user), quote(host)),
-        format!("  {}", quote(&remote)),
-    ])
+    // A separate login argument also works for unbracketed IPv6 destinations.
+    Some(format!("ssh -l {} -- {} unlock", quote(user), quote(host)))
 }
 
 pub fn ssh_hint() -> Vec<String> {
-    let mut ips: Vec<_> = if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|i| i.ip())
-        .filter(usable)
-        .collect();
-    ips.sort();
-    ips.dedup();
+    let ips = lock_common::status::local_ips(usable);
     let host = ips
         .first()
         .map(ToString::to_string)
         .unwrap_or_else(|| "<HOST-IP-OR-NAME>".into());
-    account()
-        .and_then(|user| {
-            command(&user, &host, &crate::runtime::path().ok()?, unsafe {
-                libc::geteuid()
-            })
-        })
-        .unwrap_or_else(|| vec!["SSH unlock unavailable: local account or runtime unknown".into()])
+    vec![account()
+        .and_then(|user| command(&user, &host))
+        .unwrap_or_else(|| "SSH unlock unavailable: local account unknown".into())]
 }
 
 pub fn password_indicator(empty: bool) -> &'static str {
@@ -177,14 +154,12 @@ mod tests {
     #[test]
     fn hints_use_real_account_safe_literals_and_stable_command() {
         for host in ["192.0.2.1", "2001:db8::1", "<HOST-IP-OR-NAME>"] {
-            let lines = command("desktop", host, Path::new("/run/user/1234"), 1234).unwrap();
-            assert_eq!(lines[0], format!("ssh -l 'desktop' -- '{host}' \\"));
-            assert_eq!(lines[1], "  '~/.nix-profile/bin/lock-wayland unlock'");
+            let line = command("desktop", host).unwrap();
+            assert_eq!(line, format!("ssh -l 'desktop' -- '{host}' unlock"));
         }
-        let custom = command("o'neil", "192.0.2.1", Path::new("/private/a'b"), 1234).unwrap();
-        assert!(custom[0].contains("'o'\\''neil'"));
-        assert!(custom[1].contains("XDG_RUNTIME_DIR="));
-        assert!(command("bad\nname", "192.0.2.1", Path::new("/run/user/1234"), 1234).is_none());
+        let custom = command("o'neil", "192.0.2.1").unwrap();
+        assert!(custom.contains("'o'\\''neil'"));
+        assert!(command("bad\nname", "192.0.2.1").is_none());
     }
 
     #[test]

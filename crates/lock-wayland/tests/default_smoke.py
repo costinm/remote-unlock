@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """No-enrollment smoke test on disposable headless labwc, without wtype.
 
-With --external-unlock, the caller must run unlock in another authorized
-session using the printed disposable XDG_RUNTIME_DIR (never the live runtime).
+With --external-unlock, run unlock as the test UID in the same disposable
+mount namespace.
 """
 import argparse
 import os
@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 import time
 
-from smoke import wait_line
+from smoke import test_runtime, wait_line
 
 
 def main():
@@ -27,8 +27,7 @@ def main():
     # Use the invoking user's disposable temp area, not their desktop runtime.
     with tempfile.TemporaryDirectory(prefix="lock-wayland-default-") as tmp:
         root = Path(tmp)
-        runtime = root / "runtime"
-        runtime.mkdir(mode=0o750)
+        runtime = test_runtime()
         runtime.chmod(0o750)
         config = root / "labwc"
         config.mkdir()
@@ -76,16 +75,17 @@ def main():
                     time.sleep(0.05)
                 assert any(p.name == "wayland-0" for p in sockets)
                 assert "WAYLAND_DISPLAY" not in env
-                private = runtime / "lock-wayland"
+                private = runtime / "seat-local"
+                endpoint = private / "lock.sock"
                 assert subprocess.run(
                     [binary, "unlock"], env=env, capture_output=True, timeout=5,
                 ).returncode != 0
-                assert not private.exists(), "unlock created a missing endpoint directory"
-                private.mkdir(mode=0o700)
-                endpoint = private / "lock-wayland.sock"
-                credential = root / "config/lock-wayland/desktop.age"
+                assert not private.exists(), "unlock created a missing directory"
+                assert not endpoint.exists(), "unlock created a missing endpoint"
+                credential = root / "config/remote-unlock/pin.hash"
                 assert not credential.exists()
                 # Stale pathname is not readiness and must never be removed.
+                private.mkdir(mode=0o700)
                 stale = socket.socket(socket.AF_UNIX)
                 stale.bind(str(endpoint))
                 stale.close()
@@ -94,6 +94,7 @@ def main():
                 assert refused.returncode != 0 and "LOCKED" not in stdout
                 assert endpoint.is_socket()
                 endpoint.unlink()  # Only our own deliberately stale fixture.
+                private.rmdir()
                 locker = client()
                 print(wait_line(locker, "Unlock:").strip(), flush=True)
                 print(wait_line(locker, "LOCKED outputs=2").strip(), flush=True)
@@ -104,10 +105,12 @@ def main():
                 assert locker.poll() is None
                 assert not credential.exists(), "default lock enrolled a credential"
                 if args.external_unlock:
-                    print(f"EXTERNAL_UNLOCK_RUNTIME={runtime}", flush=True)
+                    print(f"EXTERNAL_UNLOCK_TEST_PID={os.getpid()}", flush=True)
                 else:
                     subprocess.run(
-                        [binary, "unlock"], env=env, check=True,
+                        [binary, "unlock"],
+                        env=dict(env, XDG_RUNTIME_DIR="/missing-unlock-runtime"),
+                        check=True,
                         capture_output=True, timeout=5,
                     )
                 print(wait_line(locker, "UNLOCKED", timeout=60).strip(), flush=True)
@@ -120,7 +123,7 @@ def main():
                     [binary, "unlock"], env=env, capture_output=True, timeout=5,
                 ).returncode != 0
                 assert compositor.poll() is None
-                print("PASS: 0750 runtime / 0700 private endpoint, no enrollment, stale socket refusal, two-output confirmed lock, "
+                print("PASS: canonical socket, no enrollment, stale socket refusal, two-output confirmed lock, "
                       "duplicate refusal, same-UID unlock, endpoint cleanup", flush=True)
             finally:
                 for proc in clients:

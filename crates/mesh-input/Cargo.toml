@@ -1,0 +1,13 @@
+[package]
+name = "mesh-input"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+evdev = "=0.13.2"
+libc = "0.2"
+lock-common = { path = "../lock-common" }
