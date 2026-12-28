@@ -6,8 +6,8 @@ use std::{
     io::{Read, Write},
     os::fd::{AsRawFd, FromRawFd},
     os::unix::{
-        fs::MetadataExt,
-        net::{UnixListener, UnixStream},
+        fs::{FileTypeExt, MetadataExt},
+        net::{UnixDatagram, UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -15,6 +15,9 @@ use std::{
 
 pub const DIR_NAME: &str = "seat-local";
 pub const LOCK_SOCKET: &str = "lock.sock";
+pub const LOCK_REQUEST_SOCKET: &str = "lock-request.sock";
+const APPROVE: &[u8] = b"unlock\n";
+const LOCK: &[u8] = b"lock\n";
 
 pub struct Local {
     listener: UnixListener,
@@ -32,14 +35,22 @@ pub fn directory(create: bool) -> Result<File> {
 
 fn approval_directory(create: bool) -> Result<File> {
     let runtime = crate::runtime::canonical();
-    runtime_directory(&runtime, create)
-        .with_context(|| format!("open unlock runtime directory {}", runtime.join(DIR_NAME).display()))
+    runtime_directory(&runtime, create).with_context(|| {
+        format!(
+            "open unlock runtime directory {}",
+            runtime.join(DIR_NAME).display()
+        )
+    })
 }
 
 fn approval_directory_if_exists() -> Result<Option<File>> {
     let runtime = crate::runtime::canonical();
-    open_runtime_directory(&runtime, false)
-        .with_context(|| format!("open unlock runtime directory {}", runtime.join(DIR_NAME).display()))
+    open_runtime_directory(&runtime, false).with_context(|| {
+        format!(
+            "open unlock runtime directory {}",
+            runtime.join(DIR_NAME).display()
+        )
+    })
 }
 
 fn runtime_directory(path: &Path, create: bool) -> Result<File> {
@@ -80,40 +91,103 @@ fn open_runtime_directory(path: &Path, create: bool) -> Result<Option<File>> {
     }
     Ok(Some(private))
 }
-fn path(dir: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}/{LOCK_SOCKET}", dir.as_raw_fd()))
+fn path(dir: &File, socket: &str) -> PathBuf {
+    PathBuf::from(format!("/proc/self/fd/{}/{socket}", dir.as_raw_fd()))
 }
+
+/// Only for endpoints that listen immediately. The approval socket reserves
+/// its name before confirmation, so ECONNREFUSED there does not mean stale.
+pub fn bind_control(dir: &File, name: &str) -> Result<(UnixListener, PathBuf)> {
+    use std::{fs, io::ErrorKind};
+    anyhow::ensure!(
+        matches!(name, LOCK_REQUEST_SOCKET | "bar.sock" | "notify.sock"),
+        "unknown control socket"
+    );
+    let path = path(dir, name);
+    dir.lock().context("lock runtime directory")?;
+    let result = (|| -> Result<_> {
+        let listener = match UnixListener::bind(&path) {
+            Ok(listener) => listener,
+            Err(e) if e.kind() == ErrorKind::AddrInUse => {
+                let old = fs::symlink_metadata(&path)?;
+                let uid = unsafe { libc::geteuid() };
+                anyhow::ensure!(
+                    old.file_type().is_socket() && old.uid() == uid,
+                    "unexpected file at {name}"
+                );
+                let refused = ipc::connect(&path, uid).is_err_and(|e| {
+                    e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == ErrorKind::ConnectionRefused)
+                });
+                anyhow::ensure!(refused, "{name} is in use");
+                let current = fs::symlink_metadata(&path)?;
+                anyhow::ensure!(
+                    (old.dev(), old.ino()) == (current.dev(), current.ino()),
+                    "{name} changed during startup"
+                );
+                fs::remove_file(&path)?;
+                UnixListener::bind(&path)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        listener.set_nonblocking(true)?;
+        Ok((listener, path))
+    })();
+    dir.unlock()?;
+    result.with_context(|| format!("bind {name}"))
+}
+
 impl Local {
     pub fn endpoint_exists() -> Result<bool> {
         let Some(dir) = approval_directory_if_exists()? else {
             return Ok(false);
         };
-        match std::fs::symlink_metadata(path(&dir)) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Self::endpoint_live(&path(&dir, LOCK_SOCKET))
+    }
+
+    // Linux checks socket type before listen state. A datagram probe cannot
+    // queue an approval connection, even between bind and compositor Locked.
+    fn endpoint_live(path: &Path) -> Result<bool> {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        anyhow::ensure!(
+            meta.file_type().is_socket() && meta.uid() == unsafe { libc::geteuid() },
+            "unexpected approval socket entry"
+        );
+        let probe = UnixDatagram::unbound()?;
+        probe.set_nonblocking(true)?;
+        match probe.connect(path) {
+            Err(e) if e.raw_os_error() == Some(libc::EPROTOTYPE) => Ok(true),
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ECONNREFUSED | libc::ENOENT)) => {
+                Ok(false)
+            }
             Err(e) => Err(e.into()),
+            Ok(()) => bail!("unexpected datagram approval socket"),
         }
     }
     pub fn bind() -> Result<Self> {
-        Self::bind_directory(approval_directory(true)?)
+        Self::bind_directory(approval_directory(true)?, LOCK_SOCKET)
     }
-    fn bind_directory(dir: File) -> Result<Self> {
-        let path = path(&dir);
-        let fd = ipc::socket()?;
-        let (addr, len) = ipc::address(&path)?;
-        if unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                (&addr as *const libc::sockaddr_un).cast(),
-                len,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error()).context("bind shared lock.sock");
+    fn bind_directory(dir: File, socket: &str) -> Result<Self> {
+        let path = path(&dir, socket);
+        // Serialize stale cleanup with other binders, never with approval I/O.
+        // Control sockets briefly take the same lock during bar startup.
+        let deadline = Instant::now() + Duration::from_millis(100);
+        loop {
+            match dir.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(err) => return Err(err).context("reserve approval socket"),
+            }
         }
-        // Deliberately NOT listening until compositor confirmation. Early
-        // connections fail rather than becoming queued unlock requests.
-        let listener = UnixListener::from(fd);
+        let result = Self::reserve(&path);
+        dir.unlock()?;
+        let listener = result?;
         let m = std::fs::symlink_metadata(&path)?;
         Ok(Self {
             listener,
@@ -124,6 +198,33 @@ impl Local {
             active: false,
         })
     }
+
+    fn reserve(path: &Path) -> Result<UnixListener> {
+        if let Ok(old) = std::fs::symlink_metadata(path) {
+            anyhow::ensure!(!Self::endpoint_live(path)?, "approval socket in use");
+            let current = std::fs::symlink_metadata(path)?;
+            anyhow::ensure!(
+                (old.dev(), old.ino()) == (current.dev(), current.ino()),
+                "approval socket changed"
+            );
+            std::fs::remove_file(path)?;
+        }
+        let fd = ipc::socket()?;
+        let (addr, len) = ipc::address(path)?;
+        if unsafe {
+            libc::bind(
+                fd.as_raw_fd(),
+                (&addr as *const libc::sockaddr_un).cast(),
+                len,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error()).context("bind shared approval socket");
+        }
+        // Deliberately NOT listening until compositor confirmation. Early
+        // connections fail rather than becoming queued unlock requests.
+        Ok(UnixListener::from(fd))
+    }
     pub fn activate(&mut self) -> Result<()> {
         if unsafe { libc::listen(self.listener.as_raw_fd(), 16) } != 0 {
             return Err(std::io::Error::last_os_error().into());
@@ -132,8 +233,17 @@ impl Local {
         Ok(())
     }
     pub fn poll(&mut self) -> bool {
+        let mut approved = false;
+        self.poll_commands(&[APPROVE, LOCK], |command| {
+            approved |= command == APPROVE;
+            true
+        });
+        approved
+    }
+
+    fn poll_commands(&mut self, allowed: &[&[u8]], mut accept: impl FnMut(&[u8]) -> bool) {
         if !self.active {
-            return false;
+            return;
         }
         // Bounded work per event-loop tick, including under same-UID flooding.
         for _ in 0..16 {
@@ -149,7 +259,6 @@ impl Local {
                 self.clients.push((stream, Vec::new(), Instant::now()));
             }
         }
-        let mut accepted = false;
         self.clients.retain_mut(|(stream, bytes, start)| {
             if start.elapsed() > Duration::from_secs(2) {
                 return false;
@@ -159,8 +268,7 @@ impl Local {
             for _ in 0..2 {
                 match stream.read(&mut buf) {
                     Ok(0) => {
-                        if bytes == b"unlock\n" {
-                            accepted = true;
+                        if allowed.contains(&bytes.as_slice()) && accept(bytes) {
                             // Nonblocking, tiny acknowledgement; failure cannot
                             // turn an invalid frame into authorization.
                             let _ = stream.write(b"OK\n");
@@ -169,7 +277,7 @@ impl Local {
                     }
                     Ok(n) => {
                         bytes.extend_from_slice(&buf[..n]);
-                        if !b"unlock\n".starts_with(bytes) {
+                        if !allowed.iter().any(|command| command.starts_with(bytes)) {
                             return false;
                         }
                     }
@@ -179,9 +287,40 @@ impl Local {
             }
             true
         });
-        accepted
     }
 }
+
+/// Receives explicit lock requests for a running session. Never accepts unlock.
+pub struct LockRequests(Local);
+
+impl LockRequests {
+    pub fn listener(&self) -> &UnixListener {
+        &self.0.listener
+    }
+
+    pub fn bind() -> Result<Self> {
+        Self::bind_in(approval_directory(true)?)
+    }
+
+    fn bind_in(dir: File) -> Result<Self> {
+        let (listener, path) = bind_control(&dir, LOCK_REQUEST_SOCKET)?;
+        let m = std::fs::symlink_metadata(&path)?;
+        Ok(Self(Local {
+            listener,
+            path,
+            _directory: dir,
+            identity: (m.dev(), m.ino()),
+            clients: Vec::new(),
+            active: true,
+        }))
+    }
+
+    /// Acknowledge only if the session accepted the request.
+    pub fn poll(&mut self, mut accept: impl FnMut() -> bool) {
+        self.0.poll_commands(&[LOCK], |_| accept());
+    }
+}
+
 impl Drop for Local {
     fn drop(&mut self) {
         if let Ok(m) = std::fs::symlink_metadata(&self.path) {
@@ -195,12 +334,37 @@ pub(crate) fn unlock() -> Result<()> {
     request(&approval_directory(false)?)
 }
 
+pub(crate) fn lock() -> Result<()> {
+    request_lock(&approval_directory(false).context("no lock endpoint")?)
+}
+
+fn request_lock(dir: &File) -> Result<()> {
+    let uid = unsafe { libc::geteuid() };
+    let stream = match ipc::connect(&path(dir, LOCK_REQUEST_SOCKET), uid) {
+        Ok(stream) => stream,
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            ipc::connect(&path(dir, LOCK_SOCKET), uid)
+                .context("no running lock controller or ready greeter")?
+        }
+        Err(err) => return Err(err).context("connect lock request socket"),
+    };
+    send(stream, LOCK).context("lock request rejected")
+}
+
 fn request(dir: &File) -> Result<()> {
-    let mut stream = ipc::connect(&path(dir), unsafe { libc::geteuid() })?;
-    stream.write_all(b"unlock\n")?;
+    let stream = ipc::connect(&path(dir, LOCK_SOCKET), unsafe { libc::geteuid() })?;
+    send(stream, APPROVE).context("unlock request rejected")
+}
+
+fn send(mut stream: UnixStream, command: &[u8]) -> Result<()> {
+    stream.write_all(command)?;
     stream.shutdown(std::net::Shutdown::Write)?;
     if !ipc::exact_success(&mut stream)? {
-        bail!("unlock request rejected");
+        bail!("missing acknowledgement");
     }
     Ok(())
 }
@@ -218,12 +382,15 @@ mod tests {
         let dir = File::open(&root).unwrap();
         // The Wayland frontend reserves before compositor confirmation;
         // the console frontend uses the same bind, then activates after drawing.
-        let mut wayland = Local::bind_directory(dir.try_clone().unwrap()).unwrap();
-        assert!(Local::bind_directory(dir.try_clone().unwrap()).is_err());
+        let bind_approval = || Local::bind_directory(dir.try_clone().unwrap(), LOCK_SOCKET);
+        let mut wayland = bind_approval().unwrap();
+        assert!(Local::endpoint_live(&wayland.path).unwrap());
+        assert!(bind_approval().is_err());
         assert!(request(&dir).is_err());
+        assert!(request_lock(&dir).is_err());
         wayland.activate().unwrap();
         let approve = |locker: &mut Local| {
-            assert!(Local::bind_directory(dir.try_clone().unwrap()).is_err());
+            assert!(bind_approval().is_err());
             std::thread::scope(|scope| {
                 let client = scope.spawn(|| request(&dir));
                 let deadline = Instant::now() + Duration::from_secs(2);
@@ -236,18 +403,51 @@ mod tests {
         };
         approve(&mut wayland);
         drop(wayland);
-        assert!(!path(&dir).exists());
-        let mut console = Local::bind_directory(dir.try_clone().unwrap()).unwrap();
+        assert!(!path(&dir, LOCK_SOCKET).exists());
+        let mut console = bind_approval().unwrap();
         console.activate().unwrap();
         assert!(!console.poll()); // Nothing from the preceding owner carries over.
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| request_lock(&dir));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !client.is_finished() {
+                assert!(Instant::now() < deadline);
+                assert!(!console.poll(), "lock request approved an unlock");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            client.join().unwrap().unwrap();
+        });
         approve(&mut console);
         drop(console);
-        assert!(!path(&dir).exists());
-        // An abandoned socket is never mistaken for permission to unlink.
-        drop(UnixListener::bind(path(&dir)).unwrap());
+        drop(UnixListener::bind(path(&dir, LOCK_REQUEST_SOCKET)).unwrap());
+        let mut requests = LockRequests::bind_in(dir.try_clone().unwrap()).unwrap();
+        assert!(LockRequests::bind_in(dir.try_clone().unwrap()).is_err());
+        for accept in [false, true] {
+            std::thread::scope(|scope| {
+                let client = scope.spawn(|| request_lock(&dir));
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !client.is_finished() {
+                    assert!(Instant::now() < deadline);
+                    requests.poll(|| accept);
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(client.join().unwrap().is_ok(), accept);
+            });
+        }
+        drop(requests);
+        let approval_path = path(&dir, LOCK_SOCKET);
+        assert!(!approval_path.exists());
+        // A dead socket cannot authorize anything and no longer blocks locking.
+        drop(UnixListener::bind(&approval_path).unwrap());
         assert!(request(&dir).is_err());
-        assert!(Local::bind_directory(dir.try_clone().unwrap()).is_err());
-        assert!(path(&dir).exists());
+        assert!(!Local::endpoint_live(&approval_path).unwrap());
+        let recovered = bind_approval().unwrap();
+        assert!(Local::endpoint_live(&approval_path).unwrap());
+        assert!(request(&dir).is_err());
+        drop(recovered);
+        std::fs::write(&approval_path, b"keep").unwrap();
+        assert!(bind_approval().is_err());
+        assert_eq!(std::fs::read(&approval_path).unwrap(), b"keep");
         std::fs::remove_dir_all(root).unwrap();
     }
     #[test]
@@ -284,7 +484,7 @@ mod tests {
         let dir = runtime_directory(&root, true).unwrap();
         assert!(open_runtime_directory(&root, false).unwrap().is_some());
         assert_eq!(dir.metadata().unwrap().mode() & 0o7777, 0o700);
-        let mut local = Local::bind_directory(dir).unwrap();
+        let mut local = Local::bind_directory(dir, LOCK_SOCKET).unwrap();
         let lookup = runtime_directory(&root, false).unwrap();
         assert!(request(&lookup).is_err());
         local.activate().unwrap();
@@ -345,10 +545,10 @@ mod tests {
         let root = std::env::temp_dir().join(format!("lw-local-{}", std::process::id()));
         std::fs::create_dir(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut local = Local::bind_directory(File::open(&root).unwrap()).unwrap();
+        let mut local = Local::bind_directory(File::open(&root).unwrap(), LOCK_SOCKET).unwrap();
         assert!(ipc::connect(&local.path, unsafe { libc::geteuid() }).is_err());
         assert!(!local.poll());
-        assert!(Local::bind_directory(File::open(&root).unwrap()).is_err());
+        assert!(Local::bind_directory(File::open(&root).unwrap(), LOCK_SOCKET).is_err());
         local.activate().unwrap();
         assert!(ipc::connect(&local.path, unsafe { libc::geteuid() } ^ 1).is_err());
         for message in [b"garbage".as_slice(), b"unlock\nextra", b"", b"unlock"] {

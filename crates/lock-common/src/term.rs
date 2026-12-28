@@ -145,7 +145,10 @@ mod tests {
     fn rejects_invalid_tag_and_oversized_frame() {
         let mut decoder = FrameDecoder::default();
         assert_eq!(
-            decoder.read(&mut &[0x99, 0, 0, 0, 1, 0][..]).unwrap_err().kind(),
+            decoder
+                .read(&mut &[0x99, 0, 0, 0, 1, 0][..])
+                .unwrap_err()
+                .kind(),
             io::ErrorKind::InvalidData
         );
         let mut bad_len = [0u8; 5];

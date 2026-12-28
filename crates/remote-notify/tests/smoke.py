@@ -6,7 +6,7 @@ Tests:
 2. Locked-display priority (passive ASCII + raw-VT term) and headless labwc Wayland popup fallback.
 3. Active tmux client detection, @notify_unread option, and #(...) literal safety.
 4. Interactive console TUI in a PTY and stdio bridge.
-5. Dual JSON-RPC 2.0 / MCP + Part 1 fval::wire notify.sock and selective UDS forwarding to ssh-mesh.
+5. Numeric FVal notify.sock and selective UDS forwarding to ssh-mesh.
 """
 
 import argparse
@@ -67,15 +67,20 @@ def start_dbus(runtime: Path, env: dict):
     return proc, addr
 
 
-def wait_daemon_ready(binary: str, env: dict, daemon: subprocess.Popen):
+def start_bar(binary, env):
+    return subprocess.Popen([str(Path(binary).with_name("lock-wayland"))],
+                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def wait_bar_ready(binary: str, env: dict, bar: subprocess.Popen):
     def check():
-        if daemon.poll() is not None:
-            out, err = daemon.communicate(timeout=1)
-            raise AssertionError(f"daemon exited prematurely: {daemon.returncode}\n{out}\n{err}")
+        if bar.poll() is not None:
+            out, err = bar.communicate(timeout=1)
+            raise AssertionError(f"bar exited prematurely: {bar.returncode}\n{out}\n{err}")
         res = run([binary, "status"], env)
         return res.stdout.strip() if res.returncode == 0 else None
 
-    return wait_until(check, timeout=10.0, msg="remote-notify daemon failed to answer status")
+    return wait_until(check, timeout=10.0, msg="bar failed to answer status")
 
 
 def test_dbus_and_maildir(binary: str, root: Path, base_env: dict):
@@ -95,22 +100,13 @@ def test_dbus_and_maildir(binary: str, root: Path, base_env: dict):
 
     dbus_proc, addr = start_dbus(rt, env)
     env["DBUS_SESSION_BUS_ADDRESS"] = addr
-    daemon = None
-    daemon2 = None
+    bar = None
     try:
-        daemon = subprocess.Popen(
-            [binary, "daemon", "--no-wayland", "--no-tmux"],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        status = wait_daemon_ready(binary, env, daemon)
+        bar = start_bar(binary, env)
+        status = wait_bar_ready(binary, env, bar)
         assert "dbus=true" in status, f"expected dbus=true, got: {status}"
 
-        # Second daemon without --replace must fail cleanly.
-        dup = run([binary, "daemon", "--no-wayland", "--no-tmux"], env)
-        assert dup.returncode != 0, "duplicate daemon without --replace unexpectedly succeeded"
+        assert run([binary, "daemon"], env).returncode != 0
 
         info = run(
             [
@@ -242,8 +238,8 @@ def test_dbus_and_maildir(binary: str, root: Path, base_env: dict):
 
         # Action invocation marks read.
         run([binary, "action", str(id1), "open"], env, check=True)
-        cur_files = list((inbox / "cur").iterdir())
-        assert any(f.name.endswith(":2,S") for f in cur_files), cur_files
+        wait_until(lambda: any(f.name.endswith(":2,S") for f in (inbox / "cur").iterdir()),
+                   timeout=3, msg="action did not mark read")
 
         # Read + Archive transition.
         run([binary, "read", str(id3)], env, check=True)
@@ -251,12 +247,11 @@ def test_dbus_and_maildir(binary: str, root: Path, base_env: dict):
         arch_files = list((inbox / "archive/cur").iterdir())
         assert len(arch_files) == 1 and arch_files[0].name.endswith(":2,S")
 
-        # Cleanup daemon1 cleanly before testing SIGTERM.
-        daemon.terminate()
-        daemon.wait(timeout=5)
-        daemon = None
+        bar.terminate()
+        bar.wait(timeout=5)
+        bar = None
     finally:
-        for p in (daemon, daemon2, dbus_proc):
+        for p in (bar, dbus_proc):
             if p and p.poll() is None:
                 p.kill()
                 p.wait(timeout=5)
@@ -280,6 +275,7 @@ def test_locked_display_and_wayland_fallback(binary: str, root: Path, base_env: 
         base_env,
         XDG_RUNTIME_DIR=str(rt),
         XDG_DATA_HOME=str(root / "data2"),
+        REMOTE_NOTIFY_INBOX=str(root / "wayland-inbox"),
         XDG_CONFIG_HOME=str(root / "cfg2"),
         HOME=str(root / "home2"),
         WLR_BACKENDS="headless",
@@ -298,7 +294,7 @@ def test_locked_display_and_wayland_fallback(binary: str, root: Path, base_env: 
         stdout=labwc_log,
         stderr=subprocess.STDOUT,
     )
-    daemon = None
+    bar = None
     term_sock_path = rt / "custom-term.sock"
     term_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     term_listener.bind(str(term_sock_path))
@@ -316,26 +312,17 @@ def test_locked_display_and_wayland_fallback(binary: str, root: Path, base_env: 
         )
         env["WAYLAND_DISPLAY"] = "wayland-0"
 
-        daemon = subprocess.Popen(
-            [
-                binary,
-                "daemon",
-                "--no-tmux",
-                "--term-socket",
-                str(term_sock_path),
-            ],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        status = wait_daemon_ready(binary, env, daemon)
+        notify_dir = Path(env["XDG_CONFIG_HOME"]) / "remote-notify"
+        notify_dir.mkdir(parents=True)
+        (notify_dir / "config").write_text(f"term_socket = {term_sock_path}\n")
+        bar = start_bar(binary, env)
+        status = wait_bar_ready(binary, env, bar)
         assert (rt / "seat-local" / "notify.sock").is_socket()
         # Accept initial term connection, send RESIZE, then verify fallback after closing.
         term_conn = wait_until(
             lambda: _try_accept(term_listener),
             timeout=5.0,
-            msg="daemon did not connect to configured term_socket",
+            msg="bar did not connect to configured term_socket",
         )
         # Send RESIZE 24x80 frame (tag=2, len=4, rows=24, cols=80).
         term_conn.sendall(struct.pack("!BIHH", 2, 4, 24, 80))
@@ -356,7 +343,7 @@ def test_locked_display_and_wayland_fallback(binary: str, root: Path, base_env: 
         passive_conn = wait_until(
             lambda: _try_accept(passive_listener),
             timeout=5.0,
-            msg="daemon did not auto-connect to seat-local/display.sock",
+            msg="bar did not auto-connect to seat-local/display.sock",
         )
 
         # Verify passive display received a valid 4-byte BE ASCII frame <= 4096 bytes.
@@ -371,7 +358,7 @@ def test_locked_display_and_wayland_fallback(binary: str, root: Path, base_env: 
         assert "locked_displays=2" in st_locked or "locked_displays=1" in st_locked, st_locked
         assert "wayland=true" in st_locked, st_locked
 
-        # Now close both locked displays and remove sockets -> daemon must fall back to Wayland popups.
+        # Now close both locked displays and remove sockets -> bar must fall back to Wayland popups.
         passive_conn.close()
         passive_listener.close()
         passive_sock_path.unlink()
@@ -382,10 +369,10 @@ def test_locked_display_and_wayland_fallback(binary: str, root: Path, base_env: 
         wait_until(
             lambda: "locked_displays=0" in run([binary, "status"], env, check=True).stdout,
             timeout=6.0,
-            msg="daemon did not detect locked display disconnect",
+            msg="bar did not detect locked display disconnect",
         )
 
-        # Send notification in Wayland-popup mode and verify daemon stays healthy.
+        # Send notification in Wayland-popup mode and verify bar stays healthy.
         run(
             [binary, "send", "-a", "desktop", "Wayland Popup Fallback", "Should map layer-shell surface"],
             env,
@@ -395,16 +382,24 @@ def test_locked_display_and_wayland_fallback(binary: str, root: Path, base_env: 
         st_wl = run([binary, "status"], env, check=True).stdout.strip()
         assert "locked_displays=0" in st_wl and "wayland=true" in st_wl, st_wl
 
-        daemon.terminate()
-        daemon.wait(timeout=5)
-        daemon = None
+        # The preview leaves messages unseen. Opening the large panel moves
+        # displayed cards to cur/ while preserving the unread status.
+        inbox = Path(env["REMOTE_NOTIFY_INBOX"])
+        assert any((inbox / "new").iterdir())
+        run([str(Path(binary).with_name("barctl")), "notifications"], env, check=True)
+        wait_until(lambda: not any((inbox / "new").iterdir()), msg="inbox cards were not shown")
+        assert any(p.name.endswith(":2,") for p in (inbox / "cur").iterdir())
+
+        bar.terminate()
+        bar.wait(timeout=5)
+        bar = None
     finally:
         for obj in (term_listener,):
             try:
                 obj.close()
             except Exception:
                 pass
-        for p in (daemon, labwc, dbus_proc):
+        for p in (bar, labwc, dbus_proc):
             if p and p.poll() is None:
                 p.terminate()
                 try:
@@ -473,7 +468,7 @@ def test_tmux_detection_and_injection_safety(binary: str, root: Path, base_env: 
     cfg_dir = root / "cfg3" / "remote-notify"
     cfg_dir.mkdir(parents=True)
     sock_name = f"rn-smoke-{os.getpid()}"
-    (cfg_dir / "config").write_text(f"tmux_socket = {sock_name}\ntmux_timeout_ms = 1500\n")
+    (cfg_dir / "config").write_text(f"tmux_enabled = true\ntmux_socket = {sock_name}\ntmux_timeout_ms = 1500\n")
 
     env = dict(
         base_env,
@@ -504,7 +499,7 @@ def test_tmux_detection_and_injection_safety(binary: str, root: Path, base_env: 
     )
     os.close(slave)
 
-    daemon = None
+    bar = None
     sentinel = root / "pwned_by_tmux"
     try:
         wait_until(
@@ -513,18 +508,12 @@ def test_tmux_detection_and_injection_safety(binary: str, root: Path, base_env: 
             msg="tmux client failed to attach",
         )
 
-        daemon = subprocess.Popen(
-            [binary, "daemon", "--no-dbus", "--no-wayland"],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        wait_daemon_ready(binary, env, daemon)
+        bar = start_bar(binary, env)
+        wait_bar_ready(binary, env, bar)
         wait_until(
             lambda: "tmux=true" in run([binary, "status"], env, check=True).stdout,
             timeout=3.0,
-            msg="expected tmux=true in daemon status",
+            msg="expected tmux=true in bar status",
         )
 
         evil_summary = f"#(touch {sentinel}) Build OK"
@@ -546,13 +535,13 @@ def test_tmux_detection_and_injection_safety(binary: str, root: Path, base_env: 
         msgs = run(["tmux", "-L", sock_name, "show-messages"], env, check=True).stdout
         assert "Build OK" in msgs, f"expected notification in tmux show-messages, got:\n{msgs}"
 
-        daemon.terminate()
-        daemon.wait(timeout=5)
-        daemon = None
+        bar.terminate()
+        bar.wait(timeout=5)
+        bar = None
     finally:
-        if daemon and daemon.poll() is None:
-            daemon.kill()
-            daemon.wait()
+        if bar and bar.poll() is None:
+            bar.kill()
+            bar.wait()
         if client.poll() is None:
             client.terminate()
             client.wait(timeout=5)
@@ -561,7 +550,7 @@ def test_tmux_detection_and_injection_safety(binary: str, root: Path, base_env: 
 
 
 def test_tui_pty_and_bridge(binary: str, root: Path, base_env: dict):
-    print("[4/5] Console TUI PTY + JSON-RPC stdio bridge...")
+    print("[4/5] Console TUI PTY + FVal stdio bridge...")
     rt = root / "rt4"
     rt.mkdir(mode=0o700)
     inbox = root / "inbox4"
@@ -576,28 +565,14 @@ def test_tui_pty_and_bridge(binary: str, root: Path, base_env: dict):
     )
     (root / "home4").mkdir()
 
-    daemon = subprocess.Popen(
-        [binary, "daemon", "--no-dbus", "--no-wayland", "--no-tmux"],
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
+    bar = start_bar(binary, env)
     try:
-        wait_daemon_ready(binary, env, daemon)
+        wait_bar_ready(binary, env, bar)
 
-        # Bridge smoke: send JSON-RPC notify.status over stdio relay.
-        br = subprocess.run(
-            [binary, "bridge"],
-            input='{"jsonrpc":"2.0","id":1,"method":"notify.status","params":{}}\n',
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=5,
-        )
-        assert br.returncode == 0, (br.returncode, br.stdout, br.stderr)
-        st_rpc = json.loads(br.stdout.strip())
-        assert st_rpc["id"] == 1 and "unread" in st_rpc["result"], st_rpc
+        br = subprocess.run([binary, "bridge"],input=bytes.fromhex("f4 01 01 02 03 03 01 ff"),
+                            env=env,capture_output=True,timeout=5,check=True)
+        reply, end = _fval_decode(br.stdout)
+        assert end == len(br.stdout) and reply[3] == 1 and reply[6][1] == 0
 
         run([binary, "send", "-a", "chat", "TUI Hello", "Msg body"], env, check=True)
 
@@ -644,13 +619,13 @@ def test_tui_pty_and_bridge(binary: str, root: Path, base_env: dict):
         st = run([binary, "status"], env, check=True).stdout
         assert "unread=0" in st, f"expected unread=0 after marking read in TUI, got: {st}"
 
-        daemon.terminate()
-        daemon.wait(timeout=5)
-        daemon = None
+        bar.terminate()
+        bar.wait(timeout=5)
+        bar = None
     finally:
-        if daemon and daemon.poll() is None:
-            daemon.kill()
-            daemon.wait()
+        if bar and bar.poll() is None:
+            bar.kill()
+            bar.wait()
 
 
 def _drain_into(fd: int, buf: bytearray) -> bool:
@@ -746,8 +721,8 @@ def _recv_fval_record(sock: socket.socket) -> dict:
     raise AssertionError(f"timeout reading fval record: {bytes(buf)!r}")
 
 
-def test_fval_and_jsonrpc_mesh_forwarding(binary: str, root: Path, base_env: dict):
-    print("[5/5] Dual JSON-RPC 2.0 / MCP + Part 1 fval::wire notify.sock & ssh-mesh forwarding...")
+def test_fval_mesh_forwarding(binary: str, root: Path, base_env: dict):
+    print("[5/5] Numeric FVal notify.sock & ssh-mesh forwarding...")
     rt = root / "rt5"
     rt.mkdir(mode=0o700)
     cfg_dir = root / "cfg5" / "remote-notify"
@@ -777,21 +752,6 @@ def test_fval_and_jsonrpc_mesh_forwarding(binary: str, root: Path, base_env: dic
                 rec = _recv_fval_record(conn)
                 with mesh_lock:
                     forwarded_records.append(rec)
-                req_id = rec.get(3, 1)
-                reply = (
-                    b"\xF4"
-                    + _fval_u64(1)
-                    + _fval_str("")
-                    + _fval_u64(2)
-                    + _fval_str("")
-                    + _fval_u64(3)
-                    + _fval_u64(int(req_id))
-                    + _fval_u64(6)
-                    + b"\xF3"
-                    + _fval_str("ok")
-                    + b"\xFA\xFF\xFF"
-                )
-                conn.sendall(reply)
 
     mesh_thread = threading.Thread(target=mesh_serve, daemon=True)
     mesh_thread.start()
@@ -818,18 +778,12 @@ forward = true
     )
     (root / "home5").mkdir()
 
-    daemon = None
+    bar = None
     events_proc = None
     fval_sub = None
     try:
-        daemon = subprocess.Popen(
-            [binary, "daemon", "--no-dbus", "--no-wayland", "--no-tmux"],
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        wait_daemon_ready(binary, env, daemon)
+        bar = start_bar(binary, env)
+        wait_bar_ready(binary, env, bar)
         notify_sock_path = rt / "seat-local" / "notify.sock"
         assert notify_sock_path.is_socket()
 
@@ -849,78 +803,17 @@ forward = true
         # Open a Part 1 fval::wire subscription directly on seat-local/notify.sock.
         fval_sub = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         fval_sub.connect(str(notify_sock_path))
-        sub_wire = (
-            b"\xF4"
-            + _fval_u64(1)
-            + _fval_str("notify")
-            + _fval_u64(2)
-            + _fval_u64(9)  # method_id 9 = subscribe
-            + _fval_u64(3)
-            + _fval_u64(5)
-            + b"\xFF"
-        )
-        fval_sub.sendall(sub_wire)
-        sub_ack = _recv_fval_record(fval_sub)
-        assert sub_ack[3] == 5 and sub_ack[6]["subscribed"] is True, sub_ack
+        fval_sub.sendall(bytes.fromhex("f4 01 01 02 02 ff"))
+        run([binary,"send","--topic","infra/disk","-p","5","--tag","disk,root","Low disk on /","95% used"],env,check=True)
+        first = _recv_fval_record(fval_sub)
+        assert first == {1:1,2:1,5:{1:"Low disk on /",2:"95% used",3:4,4:["disk","root"]}}, first
+        run([binary,"send","Lunch?","At noon"],env,check=True)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.connect(str(notify_sock_path))
+            client.sendall(bytes.fromhex("f4 01 01 02 01 05 f4 01") + _fval_str("Temp 42C")
+                           + b"\x02" + _fval_str("Sensor node1") + bytes.fromhex("03 04 ff ff"))
 
-        # Inject JSON-RPC 2.0 notify.send requests using canonical ntfy fields.
-        p1 = '{"jsonrpc":"2.0","id":10,"method":"notify.send","params":{"topic":"infra/disk","title":"Low disk on /","message":"95% used","priority":5,"tags":["disk","root"],"app":"monitor","host":"node1"}}\n'
-        br1 = subprocess.run(
-            [binary, "bridge"],
-            input=p1,
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=5,
-        )
-        assert br1.returncode == 0, (br1.returncode, br1.stderr)
-        ack1 = json.loads(br1.stdout.strip())
-        assert ack1["jsonrpc"] == "2.0" and ack1["id"] == 10 and ack1["result"]["id"] == 1, ack1
-
-        # Inject low-priority chat alert (priority=3 should NOT forward per [priority>=4]).
-        p2 = '{"jsonrpc":"2.0","id":11,"method":"notify.send","params":{"app":"chat","title":"Lunch?","message":"At noon","priority":3}}\n'
-        br2 = subprocess.run(
-            [binary, "bridge"],
-            input=p2,
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=5,
-        )
-        assert br2.returncode == 0, (br2.returncode, br2.stderr)
-        ack2 = json.loads(br2.stdout.strip())
-        assert ack2["jsonrpc"] == "2.0" and ack2["id"] == 11 and ack2["result"]["id"] == 2, ack2
-
-        # Inject compact numeric-tag Part 1 fval::wire SendRequest directly on notify.sock (priority=4).
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as fval_cli:
-            fval_cli.connect(str(notify_sock_path))
-            fval_send = (
-                b"\xF4"
-                + _fval_u64(1)
-                + _fval_str("notify")
-                + _fval_u64(2)
-                + _fval_u64(1)  # method_id 1 = send
-                + _fval_u64(3)
-                + _fval_u64(42)
-                + _fval_u64(5)
-                + b"\xF4"
-                + _fval_u64(1)
-                + _fval_str("esp32/temp")
-                + _fval_u64(2)
-                + _fval_str("Temp 42C")
-                + _fval_u64(3)
-                + _fval_str("Sensor node1")
-                + _fval_u64(4)
-                + _fval_u64(4)
-                + _fval_u64(9)
-                + _fval_str("esp32")
-                + b"\xFF\xFF"
-            )
-            fval_cli.sendall(fval_send)
-            send_ack = _recv_fval_record(fval_cli)
-            assert send_ack[3] == 42 and send_ack[6]["id"] == 3, send_ack
-
-        # Verify JSON-RPC events stream received all 3 notifications/received with canonical ntfy fields.
+        # CLI renders the three typed deliveries as JSON lines.
         ev_buf = bytearray()
         ev_lines = []
         ev_fd = events_proc.stdout.fileno()
@@ -937,46 +830,14 @@ forward = true
                     if raw_line.strip():
                         ev_lines.append(json.loads(raw_line.decode("utf-8")))
         assert len(ev_lines) == 3, ev_lines
-        assert ev_lines[0]["method"] == "notifications/received"
-        assert ev_lines[0]["params"]["title"] == "Low disk on /"
-        assert ev_lines[0]["params"]["topic"] == "infra/disk"
-        assert ev_lines[0]["params"]["priority"] == 5
-        assert ev_lines[0]["params"]["event"] == "message"
-        assert ev_lines[1]["params"]["title"] == "Lunch?"
-        assert ev_lines[2]["params"]["title"] == "Temp 42C"
-        assert ev_lines[2]["params"]["topic"] == "esp32/temp"
-
-        # Verify fval::wire subscriber also received native TAGGED notification events.
-        fval_ev = _recv_fval_record(fval_sub)
-        assert fval_ev[1] == "notify" and fval_ev[2] == "notifications/received", fval_ev
-        assert fval_ev[5]["title"] == "Low disk on /" and fval_ev[5]["priority"] == 5
-
-        # Verify MCP lifecycle (initialize, notifications/initialized, tools/list, tools/call).
-        mcp_req = "\n".join(
-            [
-                '{"jsonrpc":"2.0","id":100,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}',
-                '{"jsonrpc":"2.0","method":"notifications/initialized"}',
-                '{"jsonrpc":"2.0","id":101,"method":"tools/list","params":{}}',
-                '{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"notify.list","arguments":{"unread_only":true,"topic":"infra/disk"}}}',
-            ]
-        ) + "\n"
-        mcp_res = subprocess.run(
-            [binary, "bridge"],
-            input=mcp_req,
-            env=env,
-            text=True,
-            capture_output=True,
-            timeout=5,
-        )
-        assert mcp_res.returncode == 0, (mcp_res.returncode, mcp_res.stderr)
-        mcp_lines = [json.loads(l) for l in mcp_res.stdout.strip().splitlines()]
-        assert len(mcp_lines) == 3, mcp_lines  # notifications/initialized emits no reply
-        assert mcp_lines[0]["id"] == 100 and mcp_lines[0]["result"]["serverInfo"]["name"] == "remote-notify"
-        tool_names = {t["name"] for t in mcp_lines[1]["result"]["tools"]}
-        assert {"notify.send", "notify.list", "notify.status"}.issubset(tool_names), tool_names
-        listed_via_mcp = mcp_lines[2]["result"]["structuredContent"]["messages"]
-        assert len(listed_via_mcp) == 1 and mcp_lines[2]["result"]["isError"] is False
-        assert listed_via_mcp[0]["topic"] == "infra/disk" and listed_via_mcp[0]["priority"] == 5
+        assert [e["title"] for e in ev_lines] == ["Low disk on /","Lunch?","Temp 42C"],ev_lines
+        assert [e["importance"] for e in ev_lines] == [4,0,4]
+        # The notification socket does not accept a JSON-RPC fallback.
+        with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as client:
+            client.settimeout(2)
+            client.connect(str(notify_sock_path))
+            client.sendall(b'{"jsonrpc":"2.0","id":1,"method":"notify.status"}\n')
+            assert not client.recv(1)
 
         # Verify selective fval::wire UDS forwarding to mock ssh-mesh (only priority>=4 -> IDs 1 and 3).
         wait_until(
@@ -988,10 +849,10 @@ forward = true
         with mesh_lock:
             assert len(forwarded_records) == 2, f"unexpected extra forwards: {forwarded_records}"
             fw = list(forwarded_records)
-        fw_titles = {r[5]["title"]: r for r in fw}
+        fw_titles = {r[5][1]: r for r in fw}
         assert set(fw_titles.keys()) == {"Low disk on /", "Temp 42C"}, fw_titles
         for rec in fw:
-            assert rec[1] == "notify" and rec[2] == "send" and rec[9] == "ntfy/alerts", rec
+            assert rec[1] == rec[2] == 1 and 3 not in rec and rec[9] == "ntfy/alerts", rec
 
         # Verify list --json prints canonical ntfy fields for all 3 stored notifications.
         listed_json = run([binary, "list", "--json"], env, check=True).stdout.strip().splitlines()
@@ -1005,15 +866,25 @@ forward = true
         events_proc.terminate()
         events_proc.wait(timeout=5)
         events_proc = None
-        daemon.terminate()
-        daemon.wait(timeout=5)
-        daemon = None
+        # A live native sender gets the chosen key on the delivery connection.
+        with socket.socket(socket.AF_UNIX) as origin:
+            origin.connect(str(notify_sock_path))
+            origin.sendall(bytes.fromhex("f4 01 01 02 04 03 01 05 f4 01 f4 01")
+                           + _fval_str("Device") + b"\x05" + _fval_str("bluetooth")
+                           + bytes.fromhex("06 f1 f4 01") + _fval_str("devices")
+                           + b"\x02" + _fval_str("Devices") + b"\xff" * 5)
+            assigned = _recv_fval_record(origin)[6][1]
+            run([binary, "action", str(assigned), "devices"], env, check=True)
+            assert _recv_fval_record(origin) == {1: 1, 2: 6, 5: {1: assigned, 2: "devices"}}
+        bar.terminate()
+        bar.wait(timeout=5)
+        bar = None
     finally:
         stop_mesh.set()
         mesh_listener.close()
         if fval_sub:
             fval_sub.close()
-        for p in (events_proc, daemon):
+        for p in (events_proc, bar):
             if p and p.poll() is None:
                 p.kill()
                 p.wait()
@@ -1036,11 +907,27 @@ def main():
     base_env = {"PATH": os.environ["PATH"]}
     with tempfile.TemporaryDirectory(prefix="remote-notify-smoke-") as tmp:
         root = Path(tmp)
-        test_dbus_and_maildir(binary, root, base_env)
-        test_locked_display_and_wayland_fallback(binary, root, base_env)
-        test_tmux_detection_and_injection_safety(binary, root, base_env)
-        test_tui_pty_and_bridge(binary, root, base_env)
-        test_fval_and_jsonrpc_mesh_forwarding(binary, root, base_env)
+        for test in (test_dbus_and_maildir, test_locked_display_and_wayland_fallback,
+                     test_tmux_detection_and_injection_safety, test_tui_pty_and_bridge,
+                     test_fval_mesh_forwarding):
+            if test is test_locked_display_and_wayland_fallback:
+                test(binary,root,base_env)
+                continue
+            # Each bar uses a private compositor. No user autostart files.
+            runtime=root/test.__name__
+            runtime.mkdir(mode=0o700)
+            for name in ("autostart", "environment", "shutdown"):
+                (runtime/name).touch()
+            (runtime/"rc.xml").write_text("<labwc_config/>")
+            env=dict(base_env, HOME=str(runtime),XDG_RUNTIME_DIR=str(runtime),WLR_BACKENDS="headless",
+                     WLR_HEADLESS_OUTPUTS="1", WLR_RENDERER="pixman")
+            with subprocess.Popen(["labwc","-C",str(runtime)],env=env) as compositor:
+                try:
+                    display=runtime/"wayland-0"
+                    wait_until(display.is_socket,timeout=5,msg="labwc startup failed")
+                    test(binary,root,dict(base_env,WAYLAND_DISPLAY=str(display)))
+                finally:
+                    compositor.terminate()
     print("ALL remote-notify SMOKE TESTS PASSED")
 
 

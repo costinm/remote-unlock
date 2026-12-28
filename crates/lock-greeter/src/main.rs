@@ -5,6 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use lock_common::{
     display,
     local::Local,
+    status,
     vt::{read_keys, Approval, LocalAuth},
 };
 use std::{
@@ -72,10 +73,18 @@ fn main() -> Result<()> {
     let vt = kms::Vt::enter()?;
     let mut output = kms::Output::open(&card)?;
     let mut display = display::Display::bind(display::Mode::Passive)?;
+    let mut ssh_hint = status::ssh_unlock_hint();
+    let mut ip_lines = status::interface_addr_lines();
+    let mut status_at = Instant::now();
     output.draw(
         &display,
-        local_auth.as_ref().and_then(LocalAuth::challenge).as_deref(),
+        local_auth
+            .as_ref()
+            .and_then(LocalAuth::challenge)
+            .as_deref(),
         local_auth.as_ref().map(LocalAuth::prompt).as_deref(),
+        &ssh_hint,
+        &ip_lines,
     )?;
     vt.check()?;
     approval.activate()?;
@@ -83,6 +92,16 @@ fn main() -> Result<()> {
         vt.check()?;
         let mut redraw = false;
         let mut local_approval = false;
+        if status_at.elapsed() >= Duration::from_secs(5) {
+            let next_hint = status::ssh_unlock_hint();
+            let next_ips = status::interface_addr_lines();
+            if next_hint != ssh_hint || next_ips != ip_lines {
+                ssh_hint = next_hint;
+                ip_lines = next_ips;
+                redraw = true;
+            }
+            status_at = Instant::now();
+        }
         if let Some(auth) = &mut local_auth {
             let mut bytes = Zeroizing::new([0u8; 256]);
             match auth.input(read_keys(0, &mut bytes[..])?) {
@@ -124,8 +143,13 @@ fn main() -> Result<()> {
         if redraw {
             output.draw(
                 &display,
-                local_auth.as_ref().and_then(LocalAuth::challenge).as_deref(),
+                local_auth
+                    .as_ref()
+                    .and_then(LocalAuth::challenge)
+                    .as_deref(),
                 local_auth.as_ref().map(LocalAuth::prompt).as_deref(),
+                &ssh_hint,
+                &ip_lines,
             )?;
         }
     }

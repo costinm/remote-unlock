@@ -1,5 +1,8 @@
 # Direct DRM greeter prototype
 
+Deferred, opt-in build. Use the [single-user console greeter](operations.md#gate-a-console-login-administrator-setup)
+for a text login gate or a supervised launcher for labwc.
+
 Prototype KMS/DRM greeter that displays a passive text stream (and optional local PIN/OCRA prompt) on a dedicated VT before launching a Wayland compositor on approval.
 
 ## Probe and run
@@ -40,7 +43,7 @@ mesh --rpc-format json-rpc unix:///run/mesh/mesh-init/mesh.sock \
 ```
 
 - `tty7` runs `lock-console lock` ([greeter-console.toml](../examples/greeters/greeter-console.toml)); `tty8` runs `lock-greeter` ([greeter-drm.toml](../examples/greeters/greeter-drm.toml)).
-- Both example units use `User = "system"` and therefore share one `/run/user/<uid>/seat-local/lock.sock` — test one at a time. (For production UID isolation, run the DRM greeter and compositor under a dedicated `ui` UID.)
+- Both example units use `User = "system"` and share `/run/user/1000/seat-local/lock.sock`. Test one at a time.
 - Requires a `mesh-init` build supporting `TTYActivateOnInput` and runtime directory setup. Switch to the VT and press a key to activate it, then approve from SSH:
 
 ```sh

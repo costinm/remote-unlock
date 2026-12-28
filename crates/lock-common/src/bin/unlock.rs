@@ -3,11 +3,13 @@ use std::{ffi::OsString, path::PathBuf};
 use zeroize::Zeroizing;
 
 const USAGE: &str = "usage: unlock
+       unlock lock | -l
        unlock pin [--force]
        unlock ocra init [--force]
        unlock ocra respond KEYFILE CHALLENGE
 
   (no args):            approve active lock via /run/user/<uid>/seat-local/lock.sock
+  lock, -l:             request that the managed session lock
   pin [--force]:        enroll local PIN/passphrase (~/.config/remote-unlock/pin.hash)
   ocra init [--force]:  generate offline OCRA key (~/.config/remote-unlock/ocra.key)
   ocra respond:         compute 8-digit OCRA response for an 8-digit challenge";
@@ -15,6 +17,7 @@ const USAGE: &str = "usage: unlock
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Unlock,
+    Lock,
     Help,
     Pin { force: bool },
     OcraInit { force: bool },
@@ -27,6 +30,10 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command> {
     };
     if first == "-h" || first == "--help" {
         return Ok(Command::Help);
+    }
+    if first == "lock" || first == "-l" {
+        ensure!(args.next().is_none(), "{USAGE}");
+        return Ok(Command::Lock);
     }
     if first == "pin" {
         let force = match args.next() {
@@ -70,6 +77,7 @@ fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Command> {
 fn main() -> Result<()> {
     match parse(std::env::args_os().skip(1))? {
         Command::Unlock => lock_common::request_unlock(),
+        Command::Lock => lock_common::request_lock(),
         Command::Help => {
             println!("{USAGE}");
             Ok(())
@@ -101,6 +109,8 @@ mod tests {
     #[test]
     fn parses_unlock_pin_and_ocra_commands() {
         assert_eq!(run(&[]).unwrap(), Command::Unlock);
+        assert_eq!(run(&["lock"]).unwrap(), Command::Lock);
+        assert_eq!(run(&["-l"]).unwrap(), Command::Lock);
         assert_eq!(run(&["--help"]).unwrap(), Command::Help);
         assert_eq!(run(&["pin"]).unwrap(), Command::Pin { force: false });
         assert_eq!(
@@ -124,6 +134,7 @@ mod tests {
         );
         for bad in [
             &["extra"][..],
+            &["lock", "extra"][..],
             &["pin", "--bad"][..],
             &["ocra"][..],
             &["ocra", "respond", "/tmp/k"][..],

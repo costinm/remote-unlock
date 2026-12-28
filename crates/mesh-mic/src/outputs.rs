@@ -30,7 +30,11 @@ impl RtpOutput {
             .with_context(|| format!("resolve --rtp-out {addr}"))?
             .next()
             .with_context(|| format!("no address resolved for {addr}"))?;
-        let bind_addr = if dest.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let bind_addr = if dest.is_ipv6() {
+            "[::]:0"
+        } else {
+            "0.0.0.0:0"
+        };
         let sock = UdpSocket::bind(bind_addr).context("bind RTP output UDP socket")?;
         Ok(Self {
             sock,

@@ -92,5 +92,8 @@ pub fn call_socket(socket_path: &Path, req: &ControlRequest) -> Result<serde_jso
             .unwrap_or("unknown error");
         anyhow::bail!("{msg}");
     }
-    Ok(val.get("result").cloned().unwrap_or(serde_json::Value::Null))
+    Ok(val
+        .get("result")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null))
 }

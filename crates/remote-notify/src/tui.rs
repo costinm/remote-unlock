@@ -1,14 +1,11 @@
 //! Interactive console TUI (`remote-notify tui`) with switchable Mail and
-//! Chat views over the Maildir inbox + optional live daemon subscription.
+//! Chat views over the Maildir inbox + optional live service subscription.
 
-use crate::{
-    control, format_short_time,
-    inbox::Inbox,
-    json::{self, JsonValue},
-    now_secs, sanitize_single_line, sanitize_terminal_text, truncate_chars, wrap_lines,
-    StoredMessage, Urgency,
-};
 use anyhow::{bail, Context, Result};
+use lock_common::notify::{
+    control, format_short_time, inbox::Inbox, now_secs, sanitize_single_line,
+    sanitize_terminal_text, truncate_chars, wrap_lines, StoredMessage, Urgency,
+};
 use std::{
     collections::BTreeMap,
     io::{self, Read, Write},
@@ -68,11 +65,11 @@ pub struct TuiState {
     pub selected_chat_msg: usize,
     pub detail_scroll: usize,
     pub status_line: String,
-    pub connected_daemon: bool,
+    pub connected: bool,
 }
 
 impl TuiState {
-    pub fn new(view: ViewMode, unread_only: bool, connected_daemon: bool) -> Self {
+    pub fn new(view: ViewMode, unread_only: bool, connected: bool) -> Self {
         Self {
             view,
             focus: ChatFocus::Channels,
@@ -85,7 +82,7 @@ impl TuiState {
             selected_chat_msg: 0,
             detail_scroll: 0,
             status_line: String::new(),
-            connected_daemon,
+            connected,
         }
     }
 
@@ -142,7 +139,11 @@ impl TuiState {
             .into_iter()
             .filter(|m| m.channel == ch.name)
             .collect();
-        msgs.sort_by(|a, b| a.timestamp_secs.cmp(&b.timestamp_secs).then_with(|| a.id.cmp(&b.id)));
+        msgs.sort_by(|a, b| {
+            a.timestamp_secs
+                .cmp(&b.timestamp_secs)
+                .then_with(|| a.id.cmp(&b.id))
+        });
         msgs
     }
 
@@ -323,7 +324,7 @@ pub fn run(opts: TuiOptions) -> Result<()> {
                 }
                 if dead {
                     sub_stream = None;
-                    state.connected_daemon = false;
+                    state.connected = false;
                     dirty = true;
                 }
                 if reload {
@@ -342,7 +343,7 @@ pub fn run(opts: TuiOptions) -> Result<()> {
             }
             if let Ok(s) = control::subscribe(None, opts.as_locked_display) {
                 sub_stream = Some(s);
-                state.connected_daemon = true;
+                state.connected = true;
                 dirty = true;
             }
         }
@@ -480,24 +481,14 @@ fn handle_keys(state: &mut TuiState, inbox: &Inbox, bytes: &[u8]) -> Result<bool
             b'M' => {
                 match state.view {
                     ViewMode::Mail => {
-                        if state.connected_daemon {
-                            let _ = control::call(
-                                None,
-                                "notify.read",
-                                &json::obj(vec![("id", JsonValue::Int(0))]),
-                            );
-                        } else {
-                            inbox.mark_all_read(None)?;
-                        }
+                        inbox.mark_all_read(None)?;
+                        control::refresh();
                     }
                     ViewMode::Chat => {
                         let channels = state.channels();
                         if let Some(ch) = channels.get(state.selected_channel) {
                             inbox.mark_all_read(Some(&ch.name))?;
-                            if state.connected_daemon {
-                                // Trigger status/display sync via socket if available.
-                                let _ = control::call(None, "notify.status", &json::obj(vec![]));
-                            }
+                            control::refresh();
                         }
                     }
                 }
@@ -507,17 +498,8 @@ fn handle_keys(state: &mut TuiState, inbox: &Inbox, bytes: &[u8]) -> Result<bool
             }
             b'a' => {
                 if let Some(msg) = state.current_message().cloned() {
-                    if state.connected_daemon
-                        && control::call(
-                            None,
-                            "notify.archive",
-                            &json::obj(vec![("id", JsonValue::Int(i64::from(msg.id)))]),
-                        )
-                        .is_ok()
-                    {
-                    } else {
-                        inbox.archive(msg.id)?;
-                    }
+                    inbox.archive(msg.id)?;
+                    control::refresh();
                     state.all_messages = inbox.list(false)?;
                     state.clamp_selection();
                     state.status_line = format!("Archived #{}", msg.id);
@@ -525,17 +507,8 @@ fn handle_keys(state: &mut TuiState, inbox: &Inbox, bytes: &[u8]) -> Result<bool
             }
             b'd' => {
                 if let Some(msg) = state.current_message().cloned() {
-                    if state.connected_daemon
-                        && control::call(
-                            None,
-                            "notify.delete",
-                            &json::obj(vec![("id", JsonValue::Int(i64::from(msg.id)))]),
-                        )
-                        .is_ok()
-                    {
-                    } else {
-                        inbox.delete(msg.id)?;
-                    }
+                    inbox.delete(msg.id)?;
+                    control::refresh();
                     state.all_messages = inbox.list(false)?;
                     state.clamp_selection();
                     state.status_line = format!("Deleted #{}", msg.id);
@@ -545,14 +518,10 @@ fn handle_keys(state: &mut TuiState, inbox: &Inbox, bytes: &[u8]) -> Result<bool
                 let idx = (d - b'1') as usize;
                 if let Some(msg) = state.current_message().cloned() {
                     if let Some(action) = msg.actions.get(idx) {
-                        if state.connected_daemon {
-                            let params = json::obj(vec![
-                                ("id", JsonValue::Int(i64::from(msg.id))),
-                                ("key", JsonValue::Str(action.key.clone())),
-                            ]);
-                            match control::call(None, "notify.action", &params) {
+                        if state.connected {
+                            match control::target(msg.id, Some(&action.key)) {
                                 Ok(_) => {
-                                    state.status_line = format!("Invoked '{}'", action.label);
+                                    state.status_line = format!("Requested '{}'", action.label);
                                     state.all_messages = inbox.list(false)?;
                                     state.clamp_selection();
                                 }
@@ -574,34 +543,16 @@ fn handle_keys(state: &mut TuiState, inbox: &Inbox, bytes: &[u8]) -> Result<bool
 }
 
 fn apply_read(state: &mut TuiState, inbox: &Inbox, id: u32) -> Result<()> {
-    if state.connected_daemon
-        && control::call(
-            None,
-            "notify.read",
-            &json::obj(vec![("id", JsonValue::Int(i64::from(id)))]),
-        )
-        .is_ok()
-    {
-    } else {
-        inbox.mark_read(id)?;
-    }
+    inbox.mark_read(id)?;
+    control::refresh();
     state.all_messages = inbox.list(false)?;
     state.clamp_selection();
     Ok(())
 }
 
 fn apply_unread(state: &mut TuiState, inbox: &Inbox, id: u32) -> Result<()> {
-    if state.connected_daemon
-        && control::call(
-            None,
-            "notify.unread",
-            &json::obj(vec![("id", JsonValue::Int(i64::from(id)))]),
-        )
-        .is_ok()
-    {
-    } else {
-        inbox.mark_unread(id)?;
-    }
+    inbox.mark_unread(id)?;
+    control::refresh();
     state.all_messages = inbox.list(false)?;
     state.clamp_selection();
     Ok(())
@@ -679,10 +630,10 @@ pub fn render_screen(state: &TuiState, rows: u16, cols: u16, now: u64) -> String
     } else {
         String::new()
     };
-    let daemon_tag = if state.connected_daemon { "live" } else { "offline" };
+    let service_tag = if state.connected { "live" } else { "offline" };
     let header = truncate_chars(
         &format!(
-            " remote-notify [{mode_label}] | {unread} unread / {total} total{filter_tag}{search_tag} | {daemon_tag} "
+            " remote-notify [{mode_label}] | {unread} unread / {total} total{filter_tag}{search_tag} | {service_tag} "
         ),
         cols,
     );
@@ -711,20 +662,18 @@ pub fn render_screen(state: &TuiState, rows: u16, cols: u16, now: u64) -> String
     out
 }
 
-fn render_mail_view(
-    state: &TuiState,
-    out: &mut String,
-    body_rows: usize,
-    cols: usize,
-    now: u64,
-) {
+fn render_mail_view(state: &TuiState, out: &mut String, body_rows: usize, cols: usize, now: u64) {
     let msgs = state.filtered_messages();
     if cols >= 100 {
         let left_w = (cols * 45 / 100).clamp(32, 64);
         let right_w = cols.saturating_sub(left_w + 3);
         let list_lines = format_mail_list(&msgs, state.selected_mail, body_rows, left_w, now);
-        let detail_lines =
-            format_detail_lines(msgs.get(state.selected_mail).copied(), right_w, body_rows, state.detail_scroll);
+        let detail_lines = format_detail_lines(
+            msgs.get(state.selected_mail).copied(),
+            right_w,
+            body_rows,
+            state.detail_scroll,
+        );
 
         for r in 0..body_rows {
             let left = list_lines.get(r).map(String::as_str).unwrap_or("");
@@ -783,7 +732,10 @@ fn format_mail_list(
         let chan = truncate_chars(&sanitize_single_line(&msg.channel), 14);
         let sum_w = width.saturating_sub(28).max(6);
         let sum = truncate_chars(&sanitize_single_line(&msg.summary), sum_w);
-        let text = truncate_chars(&format!("{mark}[{}] {ts:<5} {chan:<14} {sum}", msg.urgency.tag()), width);
+        let text = truncate_chars(
+            &format!("{mark}[{}] {ts:<5} {chan:<14} {sum}", msg.urgency.tag()),
+            width,
+        );
         let prefix = if idx == selected {
             "\x1b[7;1m"
         } else if msg.urgency == Urgency::Critical {
@@ -812,7 +764,10 @@ fn format_detail_lines(
         "\x1b[1m#{} [{}] {}\x1b[0m",
         msg.id,
         msg.urgency.as_str(),
-        truncate_chars(&sanitize_single_line(&msg.summary), width.saturating_sub(16))
+        truncate_chars(
+            &sanitize_single_line(&msg.summary),
+            width.saturating_sub(16)
+        )
     ));
     raw_lines.push(truncate_chars(
         &format!(
@@ -842,20 +797,10 @@ fn format_detail_lines(
         raw_lines.push(l);
     }
 
-    raw_lines
-        .into_iter()
-        .skip(scroll)
-        .take(max_rows)
-        .collect()
+    raw_lines.into_iter().skip(scroll).take(max_rows).collect()
 }
 
-fn render_chat_view(
-    state: &TuiState,
-    out: &mut String,
-    body_rows: usize,
-    cols: usize,
-    now: u64,
-) {
+fn render_chat_view(state: &TuiState, out: &mut String, body_rows: usize, cols: usize, now: u64) {
     let channels = state.channels();
     let sidebar_w = (cols / 3).clamp(18, 28);
     let stream_w = cols.saturating_sub(sidebar_w + 3);

@@ -1,6 +1,15 @@
 [workspace]
-members = ["crates/lock-common", "crates/lock-console", "crates/lock-tmux", "crates/lock-wayland", "crates/lock-greeter", "crates/mesh-input", "crates/mesh-mic", "crates/tmux-deck", "crates/wayland-launch", "crates/remote-notify", "crates/remote-audio"]
-default-members = ["crates/lock-common", "crates/lock-console", "crates/lock-tmux", "crates/lock-wayland", "crates/mesh-mic", "crates/tmux-deck", "crates/remote-notify", "crates/remote-audio"]
+members = ["crates/lock-common", "crates/lock-console", "crates/lock-tmux", "crates/lock-wayland", "crates/lock-greeter", "crates/mesh-input", "crates/mesh-mic", "crates/mesh-bus", "crates/tmux-deck", "crates/remote-notify", "crates/remote-audio"]
+default-members = [
+    "crates/lock-common",
+    "crates/lock-wayland",
+    "crates/remote-notify",
+    "crates/mesh-input",
+    "crates/mesh-mic",
+    "crates/mesh-bus",
+    "crates/remote-audio",
+    "crates/lock-console",
+]
 exclude = ["experiments/ocra-demo", "experiments/kindle-fb"]
 resolver = "2"
 

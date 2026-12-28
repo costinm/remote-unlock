@@ -1,0 +1,28 @@
+syntax = "proto3";
+package remote.bar;
+
+import "fval.proto";
+import "display.proto";
+import "window.proto";
+import "notify.proto";
+import "form.proto";
+option (fval.version) = "1";
+
+// One bidirectional stream per master/display pair. Send authorized
+// snapshots on connect, then changes. Never replay actions or replies.
+message BarMessage {
+  oneof payload {
+    // Snapshots report state. They cannot unlock or reroute input.
+    remote.display.DisplaySnapshot display = 1;
+    remote.window.WindowList windows = 2;
+    remote.window.InputRoute input_route = 3;
+    remote.display.DisplaySettings settings = 4;
+
+    remote.window.ActivateWindow activate = 5;
+    remote.display.DisplayContent content = 6;
+    remote.notify.Notification notification = 7;
+    remote.notify.MenuAction action = 8;
+    remote.notify.FormReply reply = 9;
+    remote.notify.WithdrawForm withdraw = 10;
+  }
+}

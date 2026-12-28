@@ -118,8 +118,8 @@ pub struct SbcPacketizer {
 
 impl SbcPacketizer {
     pub fn new(params: SbcParameters, write_mtu: usize) -> Result<Self> {
-        let encoder = SbcEncoder::new(params)
-            .map_err(|e| anyhow::anyhow!("create SbcEncoder: {e:?}"))?;
+        let encoder =
+            SbcEncoder::new(params).map_err(|e| anyhow::anyhow!("create SbcEncoder: {e:?}"))?;
         let frame_len = params.frame_length();
         // A2DP media packet = 12-byte RTP header + 1-byte SBC payload header + N frames.
         let usable = write_mtu.saturating_sub(13);

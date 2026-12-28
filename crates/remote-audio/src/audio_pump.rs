@@ -152,7 +152,8 @@ struct ToneGenerator {
 
 impl ToneGenerator {
     fn new(freq_hz: f32, duration: Duration) -> Self {
-        let total_frames = ((duration.as_secs_f64() * 48_000.0).round() as usize).max(FRAME_SAMPLES_48K);
+        let total_frames =
+            ((duration.as_secs_f64() * 48_000.0).round() as usize).max(FRAME_SAMPLES_48K);
         Self {
             freq_hz,
             phase: 0.0,
@@ -218,7 +219,13 @@ fn run_pump(
             break;
         }
 
-        drain_udp(&udp_sock, &mut udp_buf, output.is_some(), &mut jitter, &stats);
+        drain_udp(
+            &udp_sock,
+            &mut udp_buf,
+            output.is_some(),
+            &mut jitter,
+            &stats,
+        );
 
         let Some(out) = output.as_mut() else {
             // No active A2DP transport: park briefly to avoid idle spinning.
@@ -299,7 +306,9 @@ fn run_pump(
             }
         }
 
-        let wait = next_tick.saturating_duration_since(Instant::now()).min(Duration::from_millis(4));
+        let wait = next_tick
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(4));
         if !wait.is_zero() {
             std::thread::sleep(wait);
         }
@@ -338,23 +347,21 @@ fn apply_command(
             params,
             write_mtu,
             label,
-        } => {
-            match SbcPacketizer::new(params, write_mtu) {
-                Ok(packetizer) => {
-                    *output = Some(ActiveOutput {
-                        fd,
-                        packetizer,
-                        next_send_at: None,
-                    });
-                    *active_label.lock().unwrap_or_else(|e| e.into_inner()) = Some(label);
-                    jitter.clear();
-                    decoder.reset();
-                }
-                Err(err) => {
-                    eprintln!("remote-audio: SbcPacketizer init failed: {err:#}");
-                }
+        } => match SbcPacketizer::new(params, write_mtu) {
+            Ok(packetizer) => {
+                *output = Some(ActiveOutput {
+                    fd,
+                    packetizer,
+                    next_send_at: None,
+                });
+                *active_label.lock().unwrap_or_else(|e| e.into_inner()) = Some(label);
+                jitter.clear();
+                decoder.reset();
             }
-        }
+            Err(err) => {
+                eprintln!("remote-audio: SbcPacketizer init failed: {err:#}");
+            }
+        },
         PumpCommand::ClearTransport => {
             *output = None;
             *tone = None;

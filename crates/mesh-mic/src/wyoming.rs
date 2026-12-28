@@ -68,7 +68,10 @@ pub fn read_event<R: BufRead>(reader: &mut R) -> Result<Option<WyomingEvent>> {
         bail!("wyoming data_length {} exceeds limit", hdr.data_length);
     }
     if hdr.payload_length > MAX_PAYLOAD_BYTES {
-        bail!("wyoming payload_length {} exceeds limit", hdr.payload_length);
+        bail!(
+            "wyoming payload_length {} exceeds limit",
+            hdr.payload_length
+        );
     }
 
     let mut data = hdr.data.unwrap_or_default();
@@ -177,10 +180,7 @@ fn handle_client(
             Ok(None) => break,
             Err(err) => {
                 if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-                    if matches!(
-                        io_err.kind(),
-                        ErrorKind::WouldBlock | ErrorKind::TimedOut
-                    ) {
+                    if matches!(io_err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
                         continue;
                     }
                 }
@@ -210,16 +210,9 @@ fn handle_client(
                     .get("rate")
                     .and_then(Value::as_u64)
                     .unwrap_or(u64::from(SAMPLE_RATE)) as u32;
-                stream_width = ev
-                    .data
-                    .get("width")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(2) as u32;
-                stream_channels = ev
-                    .data
-                    .get("channels")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(1) as u32;
+                stream_width = ev.data.get("width").and_then(Value::as_u64).unwrap_or(2) as u32;
+                stream_channels =
+                    ev.data.get("channels").and_then(Value::as_u64).unwrap_or(1) as u32;
 
                 let id = ev
                     .data
@@ -389,7 +382,10 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        router.lock().unwrap().set_armed(&["esp-wyoming".into()], true);
+        router
+            .lock()
+            .unwrap()
+            .set_armed(&["esp-wyoming".into()], true);
 
         let mut samples = Vec::new();
         for i in 0..640 {

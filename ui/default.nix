@@ -1,4 +1,4 @@
-{ pkgs, remoteUnlock }:
+{ pkgs }:
 let
   chrome = import ./browser.nix { inherit pkgs; };
   waySecure = pkgs.way-secure or (pkgs.callPackage ./way-secure.nix { });
@@ -26,7 +26,7 @@ let
   };
 
   # Opt in from the host supervisor; the UI session never starts this.
-  # Packaged as a separate buildEnv entry so share/mesh-init merges with remoteUnlock.
+  # Packaged as a separate buildEnv entry.
   hostBluezUnit = pkgs.writeTextDir "share/mesh-init/host-bluetooth/host-bluez.toml" ''
     [Service]
     Type = "exec"
@@ -74,7 +74,6 @@ let
       chrome
       hostBluezUnit
       waySecure
-      remoteUnlock
     ] ++ (with pkgs; [
       mesa # run/opengl-driver
 
@@ -88,15 +87,13 @@ let
       labwc
       firefox
       foot
-      waybar
-      wofi
       fuzzel
       rofi
       alttab
       d-spy
       libinput
       libnotify
-      swayidle
+      kanshi
       wlopm
       dunst
       mako
@@ -127,9 +124,9 @@ let
         --set-default ALSA_CONFIG_UCM2 ${pkgs.alsa-ucm-conf}/share/alsa/ucm2
       mkdir -p "$out/etc/fonts"
       ln -s ${fontsConf} "$out/etc/fonts/fonts.conf"
-      # Wrap the real shipped entry points; start-labwc comes from remoteUnlock
+      # Wrap the real shipped entry points; start-labwc ships separately in remote-unlock
       # and launches labwc whose children inherit these matching Fontconfig rules.
-      for app in labwc labnag foot footclient fuzzel waybar wofi rofi \
+      for app in labwc labnag foot footclient fuzzel rofi \
         d-spy wdisplays dunst mako \
         ${pkgs.lib.concatStringsSep " " (map (name: "fc-${name}") [
           "cache" "cat" "conflist" "list" "match" "pattern" "query" "scan" "validate"

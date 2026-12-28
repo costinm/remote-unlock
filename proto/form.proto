@@ -1,0 +1,111 @@
+syntax = "proto3";
+package remote.notify;
+
+import "fval.proto";
+option (fval.version) = "1";
+
+// Action or choice. Keys are opaque and unique within a list.
+message MenuItem {
+  string key = 1 [(fval.required) = true, (fval.max) = "128 B"];
+  string label = 2 [(fval.max) = "512 B"];
+  string icon = 3 [(fval.max) = "80 B"];
+  bool disabled = 4;
+}
+
+// A higher revision replaces the same publisher's form by ID.
+message Form {
+  string id = 1 [(fval.required) = true];
+  // Destination for a later FormReply. Omit for a live reply.
+  string reply_to = 2;
+  uint64 revision = 3;
+  // Unix seconds. Zero means no deadline.
+  uint64 expires_at = 4;
+  repeated Field fields = 5;
+  // Selecting one enabled action submits all answers.
+  repeated MenuItem actions = 6 [(fval.required) = true];
+}
+
+// One input per field. Unsupported required inputs block submission.
+message Field {
+  // Unique within the form.
+  string id = 1 [(fval.required) = true];
+  string label = 2 [(fval.required) = true];
+  string help = 3;
+  bool required = 4;
+  Value initial = 5;
+
+  oneof input {
+    TextInput text = 6;
+    ToggleInput toggle = 7;
+    ChoiceInput choice = 8;
+    NumberInput number = 9;
+  }
+}
+
+message TextInput {
+  bool multiline = 1;
+  // Unicode scalar count. Zero means unlimited.
+  uint32 max_length = 2;
+  repeated string suggestions = 3;
+}
+
+message ToggleInput {}
+
+message ChoiceInput {
+  repeated MenuItem items = 1 [(fval.required) = true];
+  bool multiple = 2;
+  // Filter locally.
+  bool searchable = 3;
+}
+
+// Finite numbers with optional inclusive bounds.
+message NumberInput {
+  optional double min = 1;
+  optional double max = 2;
+  // Increment from min or zero. Zero disables stepping.
+  double step = 3;
+}
+
+message Selection {
+  // Distinct enabled keys. A required choice needs at least one.
+  repeated string keys = 1;
+}
+
+// Match the field type. False, zero and empty text are explicit values.
+message Value {
+  oneof value {
+    string text = 1;
+    bool toggle = 2;
+    Selection choice = 3;
+    double number = 4;
+  }
+}
+
+message Answer {
+  // Field ID.
+  string id = 1 [(fval.required) = true];
+  Value value = 2 [(fval.required) = true];
+}
+
+message Cancelled {}
+
+// Accept at most one reply per current, unexpired form revision.
+message FormReply {
+  // Form ID.
+  string id = 1 [(fval.required) = true];
+  uint64 revision = 2;
+  oneof outcome {
+    // Selected action key.
+    string action = 3;
+    // Explicit cancellation carries no answers.
+    Cancelled cancelled = 4;
+  }
+  // At most one answer per field.
+  repeated Answer answers = 5;
+}
+
+// Withdraw the publisher's form through the specified revision.
+message WithdrawForm {
+  string id = 1 [(fval.required) = true];
+  uint64 revision = 2;
+}

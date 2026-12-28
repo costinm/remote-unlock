@@ -4,7 +4,7 @@ use busd::bus::Bus;
 use busd::config::Config;
 use busd::policy::{Ids, Policy};
 use futures_util::future::{select, Either};
-use remote_audio::bus_policy::build_bus_policy_xml;
+use mesh_bus::bus_policy::build_bus_policy_xml;
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::pin::pin;

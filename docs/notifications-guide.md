@@ -1,11 +1,17 @@
 # Notifications Guide
 
-Once installed, notifications work automatically across your screens with no setup needed:
+Compartment notifications stay in memory. The bar keeps up to four recent
+private previews and 16 live notifications per private bus (128 across buses).
+Private buses accept 16 notification requests per second. They cannot write
+to the desktop Maildir, trigger shell hooks or forward to a mesh destination.
 
-- **Screen locked:** Alerts appear on the locked screen so you see them right away.
-- **Desktop unlocked:** Alerts pop up in the corner of your screen (left-click to open/act, right-click to dismiss, middle-click to clear all).
-- **Inside `tmux`:** A short alert flashes in the bottom status bar along with your unread count.
-- **Saved inbox:** Non-temporary alerts stay in your personal inbox until you read or archive them.
+The `lock-wayland` bar hosts the notification service for `start-labwc` sessions:
+
+- **Screen locked:** The `lock-wayland` bar hides notifications by default. The owner can enable inbox previews through `idle.set_policy`. Previews appear only in active mode; in away mode the lock screen stays black even when the display wakes.
+- **Desktop unlocked:** Click the bell or run `barctl notifications` to acknowledge up to eight visible cards. Reopen if the count is still positive. New arrivals wait for the next opening. Five-second previews below the bar leave the count unchanged.
+- **Critical alerts:** Corner popups support left-click to open/act, right-click to dismiss and middle-click to clear all.
+- **Optional `tmux` alerts:** Set `tmux_enabled = true` in `~/.config/remote-notify/config` before starting the bar to show status-line alerts.
+- **Saved inbox:** Viewing the menu moves displayed messages from `new/` to `cur/` without setting the read flag. They remain in `remote-notify list --unread` until you mark them read, archive or delete them.
 
 ## Daily Commands
 

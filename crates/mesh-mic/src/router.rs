@@ -507,10 +507,22 @@ mod tests {
     fn off_by_default_and_room_arming_work() {
         let mut router = MicRouter::new(RouterConfig::default());
         let ssrc_a = router
-            .register("office-esp".into(), "office".into(), SourceKind::Array, None, None)
+            .register(
+                "office-esp".into(),
+                "office".into(),
+                SourceKind::Array,
+                None,
+                None,
+            )
             .unwrap();
         let ssrc_b = router
-            .register("kitchen-esp".into(), "kitchen".into(), SourceKind::Array, None, None)
+            .register(
+                "kitchen-esp".into(),
+                "kitchen".into(),
+                SourceKind::Array,
+                None,
+                None,
+            )
             .unwrap();
 
         let mut phase = 0.0;
@@ -535,10 +547,22 @@ mod tests {
     fn hysteresis_prevents_ping_pong_and_switches_when_sustained() {
         let mut router = MicRouter::new(RouterConfig::default());
         let ssrc_a = router
-            .register("office".into(), "office".into(), SourceKind::Array, None, None)
+            .register(
+                "office".into(),
+                "office".into(),
+                SourceKind::Array,
+                None,
+                None,
+            )
             .unwrap();
         let ssrc_b = router
-            .register("kitchen".into(), "kitchen".into(), SourceKind::Array, None, None)
+            .register(
+                "kitchen".into(),
+                "kitchen".into(),
+                SourceKind::Array,
+                None,
+                None,
+            )
             .unwrap();
         router.set_armed(&["all".into()], true);
 
@@ -588,10 +612,22 @@ mod tests {
     fn headset_preempts_room_and_falls_back_on_disable_or_timeout() {
         let mut router = MicRouter::new(RouterConfig::default());
         let ssrc_room = router
-            .register("kitchen".into(), "kitchen".into(), SourceKind::Array, None, None)
+            .register(
+                "kitchen".into(),
+                "kitchen".into(),
+                SourceKind::Array,
+                None,
+                None,
+            )
             .unwrap();
         let ssrc_hs = router
-            .register("bt-headset".into(), "mobile".into(), SourceKind::Headset, None, None)
+            .register(
+                "bt-headset".into(),
+                "mobile".into(),
+                SourceKind::Headset,
+                None,
+                None,
+            )
             .unwrap();
         router.set_armed(&["kitchen".into()], true);
 
@@ -629,10 +665,22 @@ mod tests {
     fn manual_pin_overrides_headset_for_intercom() {
         let mut router = MicRouter::new(RouterConfig::default());
         let ssrc_room = router
-            .register("nursery".into(), "nursery".into(), SourceKind::Array, None, None)
+            .register(
+                "nursery".into(),
+                "nursery".into(),
+                SourceKind::Array,
+                None,
+                None,
+            )
             .unwrap();
         let ssrc_hs = router
-            .register("bt-headset".into(), "mobile".into(), SourceKind::Headset, None, None)
+            .register(
+                "bt-headset".into(),
+                "mobile".into(),
+                SourceKind::Headset,
+                None,
+                None,
+            )
             .unwrap();
         router.set_armed(&["all".into()], true);
         router.set_pin(Some("nursery")).unwrap();

@@ -142,6 +142,8 @@ impl Output {
         display: &Display,
         challenge: Option<&str>,
         prompt: Option<&str>,
+        ssh_hint: &str,
+        ip_lines: &[String],
     ) -> Result<()> {
         let (w, h) = self.buffer.size();
         let pitch = self.buffer.pitch();
@@ -156,6 +158,8 @@ impl Output {
             &display.text,
             challenge,
             prompt,
+            ssh_hint,
+            ip_lines,
         )
     }
 

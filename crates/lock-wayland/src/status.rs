@@ -1,7 +1,5 @@
 //! Read-only local status. No commands, private key reads or network requests.
-use std::{
-    ffi::CStr, fs::OpenOptions, io::Read, net::IpAddr, os::unix::fs::OpenOptionsExt, path::Path,
-};
+use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::Path};
 
 const DEFAULT_PUBLIC_KEY: &str = "/etc/ssh/ssh_host_ed25519_key.pub";
 
@@ -38,72 +36,12 @@ fn fingerprint_at(path: &Path) -> String {
     )
 }
 
-fn usable(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => {
-            !ip.is_loopback()
-                && !ip.is_link_local()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && !ip.is_broadcast()
-        }
-        IpAddr::V6(ip) => {
-            !ip.is_loopback()
-                && !ip.is_unspecified()
-                && !ip.is_multicast()
-                && (ip.segments()[0] & 0xffc0 != 0xfe80)
-        }
-    }
+pub fn ssh_hint() -> String {
+    lock_common::status::ssh_unlock_hint()
 }
 
-fn account() -> Option<String> {
-    let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
-    let mut buffer = vec![0u8; 65536];
-    let mut result = std::ptr::null_mut();
-    // Resolve the effective account, never trust USER/LOGNAME from the environment.
-    let rc = unsafe {
-        libc::getpwuid_r(
-            libc::geteuid(),
-            entry.as_mut_ptr(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut result,
-        )
-    };
-    if rc != 0 || result.is_null() {
-        return None;
-    }
-    let entry = unsafe { entry.assume_init() };
-    if entry.pw_name.is_null() {
-        return None;
-    }
-    unsafe { CStr::from_ptr(entry.pw_name) }
-        .to_str()
-        .ok()
-        .map(str::to_owned)
-}
-
-fn quote(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
-}
-
-fn command(user: &str, host: &str) -> Option<String> {
-    if user.is_empty() || user.chars().any(char::is_control) {
-        return None;
-    }
-    // A separate login argument also works for unbracketed IPv6 destinations.
-    Some(format!("ssh -l {} -- {} unlock", quote(user), quote(host)))
-}
-
-pub fn ssh_hint() -> Vec<String> {
-    let ips = lock_common::status::local_ips(usable);
-    let host = ips
-        .first()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| "<HOST-IP-OR-NAME>".into());
-    vec![account()
-        .and_then(|user| command(&user, &host))
-        .unwrap_or_else(|| "SSH unlock unavailable: local account unknown".into())]
+pub fn ip_lines() -> Vec<String> {
+    lock_common::status::interface_addr_lines()
 }
 
 pub fn password_indicator(empty: bool) -> &'static str {
@@ -117,6 +55,7 @@ pub fn password_indicator(empty: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn missing_identity_is_not_an_authentication_decision() {
         assert_eq!(
@@ -153,29 +92,38 @@ mod tests {
 
     #[test]
     fn hints_use_real_account_safe_literals_and_stable_command() {
-        for host in ["192.0.2.1", "2001:db8::1", "<HOST-IP-OR-NAME>"] {
-            let line = command("desktop", host).unwrap();
-            assert_eq!(line, format!("ssh -l 'desktop' -- '{host}' unlock"));
+        assert_eq!(
+            lock_common::status::ssh_command("desktop", "host6").as_deref(),
+            Some("ssh desktop@host6 unlock")
+        );
+        for host in ["192.0.2.1", "2001:db8::1", "<HOST>"] {
+            let line = lock_common::status::ssh_command("desktop", host).unwrap();
+            assert_eq!(line, format!("ssh desktop@{host} unlock"));
         }
-        let custom = command("o'neil", "192.0.2.1").unwrap();
-        assert!(custom.contains("'o'\\''neil'"));
-        assert!(command("bad\nname", "192.0.2.1").is_none());
+        let custom = lock_common::status::ssh_command("o'neil", "192.0.2.1").unwrap();
+        assert!(custom.contains("'o'\\''neil@192.0.2.1'"));
+        assert!(lock_common::status::ssh_command("bad\nname", "192.0.2.1").is_none());
     }
 
     #[test]
     fn excludes_unusable_addresses_and_empty_password_placeholder() {
-        for ip in [
-            "127.0.0.1",
-            "169.254.1.2",
-            "0.0.0.0",
-            "::1",
-            "fe80::1",
-            "ff02::1",
-        ] {
-            assert!(!usable(&ip.parse().unwrap()), "{ip}");
+        for ip in ["127.0.0.1", "169.254.1.2", "0.0.0.0", "::1", "ff02::1"] {
+            assert!(
+                !lock_common::status::is_display_ip(&ip.parse().unwrap()),
+                "{ip}"
+            );
         }
-        for ip in ["192.168.1.2", "100.64.0.1", "2001:db8::1", "fd00::1"] {
-            assert!(usable(&ip.parse().unwrap()), "{ip}");
+        for ip in [
+            "192.168.1.2",
+            "100.64.0.1",
+            "2001:db8::1",
+            "fd00::1",
+            "fe80::1",
+        ] {
+            assert!(
+                lock_common::status::is_display_ip(&ip.parse().unwrap()),
+                "{ip}"
+            );
         }
         assert_eq!(password_indicator(true), "");
         assert_eq!(password_indicator(false), "********");

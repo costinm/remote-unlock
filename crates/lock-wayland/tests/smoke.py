@@ -54,6 +54,8 @@ def test_runtime():
 def main():
     binary = str(Path(sys.argv[1]).resolve())
     unlock_bin = str(Path(binary).with_name("unlock"))
+    standalone = Path(binary).parent / "examples/wayland-standalone"
+    binary = Path(binary).with_name("barctl")
     for tool in ("labwc", "wtype"):
         if not shutil.which(tool):
             raise SystemExit(f"BLOCKED: missing {tool}; use nix develop")
@@ -117,7 +119,7 @@ def main():
             log = open(root / f"client-{len(clients)}.log", "w+")
             client_logs.append(log)
             proc = subprocess.Popen(
-                [binary, command, *args], env=env,
+                [standalone, command, *args], env=env,
                 stdout=subprocess.PIPE, stderr=log,
                 text=True, bufsize=1, pass_fds=pass_fds,
             )
@@ -316,7 +318,7 @@ def main():
             # Explicit selection failure must not fall through to wayland-0.
             for display in ("missing-session", str(runtime / "missing-session")):
                 failed_env = dict(env, WAYLAND_DISPLAY=display)
-                refused = subprocess.run([binary, "lock"], env=failed_env, capture_output=True, timeout=5)
+                refused = subprocess.run([standalone, "lock"], env=failed_env, capture_output=True, timeout=5)
                 assert refused.returncode != 0 and b"LOCKED" not in refused.stdout
                 assert not endpoint.exists()
             credential.write_bytes(saved)
@@ -368,6 +370,23 @@ def main():
             assert locker.wait(timeout=5) == 0
             del env["LOCK_WAYLAND_BLANK_SECONDS"]
             print("PASS: independent black blank; wake key discarded; correct passphrase preserved")
+            # With no blank timer the bar must still consume a DPMS wake key.
+            locker = subprocess.Popen([Path(binary).with_name("lock-wayland")], env=env,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            clients.append(locker)
+            wait_line(locker, "WATCH armed")
+            subprocess.run([binary, "idle", "lock"], env=env, check=True, capture_output=True, timeout=5)
+            wait_line(locker, "LOCKED")
+            subprocess.run([binary, "idle", "dpms", "off"], env=env, check=True,
+                           capture_output=True, timeout=5)
+            wait_line(locker, "DPMS off")
+            type_password(b" ")
+            wait_line(locker, "WOKE still locked")
+            type_password(fixture)
+            wait_line(locker, "UNLOCKED", timeout=60)
+            locker.terminate()
+            assert locker.wait(timeout=5) == 0
+            print("PASS: DPMS wake key discarded before first PIN attempt")
             # Inherited socketpair current-lock capability.
             a, b = socket.socketpair()
             locker = client("--service-fd", str(a.fileno()), pass_fds=(a.fileno(),))

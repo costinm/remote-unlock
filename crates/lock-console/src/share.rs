@@ -302,13 +302,13 @@ pub fn send() -> Result<()> {
     let mut socket = ipc::connect(&path(&dir), uid).context("connect console sharing socket")?;
     socket.set_read_timeout(Some(CONSENT_TIMEOUT + Duration::from_secs(2)))?;
     let mut mode = [0];
-    eprintln!("Waiting for local terminal approval (v or i)...");
+    lock_common::log_error!("Waiting for local terminal approval (v or i)...");
     socket
         .read_exact(&mut mode)
         .context("sharing not approved")?;
     match &mode {
-        b"V" => eprintln!("Sharing: view only"),
-        b"I" => eprintln!("Sharing: terminal keys will be written to stdout"),
+        b"V" => lock_common::log_error!("Sharing: view only"),
+        b"I" => lock_common::log_error!("Sharing: terminal keys will be written to stdout"),
         _ => bail!("invalid sharing mode"),
     }
     relay(&mut socket, mode == *b"I")

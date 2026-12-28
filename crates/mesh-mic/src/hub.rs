@@ -99,8 +99,7 @@ impl HubHandle {
             .map(|addr| WakeClient::spawn(addr, cfg.wake_model.clone()));
         let wake_gated = wake_client.is_some() || cfg.gate_rtp_on_wake;
 
-        let stt_needed =
-            wake_gated || cfg.stt_backend.is_some() || cfg.utterance_dir.is_some();
+        let stt_needed = wake_gated || cfg.stt_backend.is_some() || cfg.utterance_dir.is_some();
         let stt_worker = if stt_needed {
             Some(Arc::new(SttWorker::spawn(
                 cfg.stt_backend.clone(),

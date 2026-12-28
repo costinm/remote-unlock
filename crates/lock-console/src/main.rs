@@ -112,7 +112,9 @@ fn lock(sharing: bool, passive: bool, raw_term: bool) -> Result<()> {
         .and_then(|result| match result {
             Ok(share) => Some(share),
             Err(error) => {
-                eprintln!("Console sharing unavailable; locking without it: {error:#}");
+                lock_common::log_error!(
+                    "Console sharing unavailable; locking without it: {error:#}"
+                );
                 None
             }
         });
@@ -121,7 +123,7 @@ fn lock(sharing: bool, passive: bool, raw_term: bool) -> Result<()> {
         .and_then(|result| match result {
             Ok(receiver) => Some(receiver),
             Err(error) => {
-                eprintln!("Console term unavailable; locking without it: {error:#}");
+                lock_common::log_error!("Console term unavailable; locking without it: {error:#}");
                 None
             }
         });
@@ -132,7 +134,7 @@ fn lock(sharing: bool, passive: bool, raw_term: bool) -> Result<()> {
         match display::Display::bind(display::Mode::Passive) {
             Ok(mut receiver) => passive_loop(&mut receiver, false, || local.poll())?,
             Err(error) => {
-                eprintln!("Passive display unavailable; still locked: {error:#}");
+                lock_common::log_error!("Passive display unavailable; still locked: {error:#}");
                 false
             }
         }
@@ -530,24 +532,16 @@ impl<'a> Menu<'a> {
 
 fn draw(menu: Option<&Menu<'_>>) -> io::Result<()> {
     let mut out = io::stdout().lock();
-    let ips = if menu.is_some() {
-        current_ips()
+    let (ssh_hint, ip_lines) = if menu.is_some() {
+        (
+            lock_common::status::ssh_unlock_hint(),
+            lock_common::status::interface_addr_lines(),
+        )
     } else {
-        String::new()
+        (String::new(), Vec::new())
     };
-    render(&mut out, menu, &ips)?;
+    render(&mut out, menu, &ssh_hint, &ip_lines)?;
     out.flush()
-}
-
-fn current_ips() -> String {
-    let ips = lock_common::status::console_ips();
-    if ips.is_empty() {
-        return "unavailable".into();
-    }
-    ips.iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn passive_loop(
@@ -628,7 +622,12 @@ fn render_passive(
     Ok(())
 }
 
-fn render(mut out: impl Write, menu: Option<&Menu<'_>>, ips: &str) -> io::Result<()> {
+fn render(
+    mut out: impl Write,
+    menu: Option<&Menu<'_>>,
+    ssh_hint: &str,
+    ip_lines: &[String],
+) -> io::Result<()> {
     write!(out, "{CLEAR}\x1b[?25l")?;
     if let Some(menu) = menu {
         out.write_all(b"CONSOLE LOCKED\r\n")?;
@@ -641,7 +640,16 @@ fn render(mut out: impl Write, menu: Option<&Menu<'_>>, ips: &str) -> io::Result
         } else {
             out.write_all(b"Waiting for remote approval. No local password prompt.\r\n")?;
         }
-        write!(out, "IP: {ips}\r\n\r\nAfter approval:\r\n")?;
+        write!(out, "Unlock over SSH: {ssh_hint}\r\n")?;
+        if ip_lines.is_empty() {
+            out.write_all(b"IP: unavailable\r\n")?;
+        } else {
+            out.write_all(b"IP:\r\n")?;
+            for line in ip_lines {
+                write!(out, "  {line}\r\n")?;
+            }
+        }
+        out.write_all(b"\r\nAfter approval:\r\n")?;
         for (index, action) in menu.actions.iter().enumerate() {
             let marker = if index == menu.selected { '>' } else { ' ' };
             write!(out, "{marker} {}\r\n", action.label())?;
@@ -853,7 +861,7 @@ fn wait_for_approval(
             menu.blank = true;
             if let Some(backlight) = &mut backlight {
                 if let Err(error) = backlight.blank(fd) {
-                    eprintln!("Could not turn off console backlight: {error}");
+                    lock_common::log_error!("Could not turn off console backlight: {error}");
                 }
             }
         }
@@ -910,22 +918,36 @@ mod tests {
 
     #[test]
     fn locked_render_includes_ips_and_only_available_actions() {
+        let ips = vec![
+            "br-lan: 192.0.2.1".to_string(),
+            "br-lan: fe80::1".to_string(),
+        ];
         let mut output = Vec::new();
-        render(&mut output, Some(&Menu::new(&[Action::Shell])), "192.0.2.1").unwrap();
+        render(
+            &mut output,
+            Some(&Menu::new(&[Action::Shell])),
+            "ssh system@host6 unlock",
+            &ips,
+        )
+        .unwrap();
         let screen = String::from_utf8(output).unwrap();
-        assert!(screen.contains("IP: 192.0.2.1\r\n\r\nAfter approval:\r\n> Shell\r\n"));
+        assert!(screen.contains("Unlock over SSH: ssh system@host6 unlock\r\n"));
+        assert!(screen.contains(
+            "IP:\r\n  br-lan: 192.0.2.1\r\n  br-lan: fe80::1\r\n\r\nAfter approval:\r\n> Shell\r\n"
+        ));
         assert!(!screen.contains("Start graphics"));
         assert!(!screen.contains("Tab:"));
 
         let mut menu = Menu::new(&[Action::Shell, Action::Graphics]);
         menu.input(b"\t");
         let mut output = Vec::new();
-        render(&mut output, Some(&menu), "192.0.2.1").unwrap();
+        render(&mut output, Some(&menu), "ssh system@host6 unlock", &[]).unwrap();
         let screen = String::from_utf8(output).unwrap();
+        assert!(screen.contains("IP: unavailable\r\n\r\nAfter approval:\r\n"));
         assert!(screen.contains("  Shell\r\n> Start graphics\r\n\r\nTab:"));
 
         let mut output = Vec::new();
-        render(&mut output, None, "192.0.2.1").unwrap();
+        render(&mut output, None, "ssh system@host6 unlock", &ips).unwrap();
         assert_eq!(output, format!("{CLEAR}\x1b[?25l").as_bytes());
     }
 

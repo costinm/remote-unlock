@@ -84,7 +84,7 @@ impl Backlight {
 impl Drop for Backlight {
     fn drop(&mut self) {
         if let Err(error) = self.restore() {
-            eprintln!("Could not restore console backlight: {error}");
+            lock_common::log_error!("Could not restore console backlight: {error}");
         }
     }
 }

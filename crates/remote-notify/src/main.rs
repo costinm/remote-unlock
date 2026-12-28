@@ -1,14 +1,11 @@
 //! CLI entrypoint for `remote-notify`.
 
 use anyhow::{bail, Context, Result};
-use remote_notify::{
-    config::{default_inbox_dir, Config},
-    control, daemon, dbus, format_short_time, hostname,
-    inbox::Inbox,
-    json::{self, JsonValue},
-    now_secs, parse_priority, sanitize_single_line, sanitize_terminal_text,
-    tui::{self, TuiOptions, ViewMode},
-    Action, IncomingNotification, Urgency,
+mod json;
+mod tui;
+use lock_common::notify::{
+    config::Config, control, format_short_time, hostname, inbox::Inbox, now_secs, parse_priority,
+    sanitize_single_line, sanitize_terminal_text, wire, Action, IncomingNotification, Urgency,
 };
 use std::{
     io::{self, Read, Write},
@@ -16,11 +13,11 @@ use std::{
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
+use tui::{TuiOptions, ViewMode};
 
 const USAGE: &str = "usage: remote-notify <command> [options]
 
 Commands:
-  daemon [OPTIONS]    Run D-Bus notification daemon, Maildir inbox, and router
   send [OPTIONS] SUMMARY [BODY]
                       Send a notification (control socket, D-Bus, or direct Maildir)
   tui [OPTIONS]       Interactive console Mail/Chat inbox TUI
@@ -36,20 +33,11 @@ Commands:
   delete [--inbox DIR] <ID>
                       Delete message permanently
   dismiss [ID|all]    Dismiss active Wayland popup(s)
-  action <ID> <KEY>   Invoke a notification action key via daemon
-  status [--json]     Query running daemon status
+  action <ID> <KEY>   Invoke a notification action key via the bar
+  status [--json]     Query running bar status
   events [--as-locked-display]
-                      Stream live JSONL events from notify.sock
+                      Print live FVal notifications as JSONL
   bridge              Bidirectional stdio relay to notify.sock (for ssh -T)
-
-Daemon options:
-  --config PATH       Explicit Mako-style config file
-  --replace           Take over org.freedesktop.Notifications if another daemon runs
-  --no-dbus           Do not connect to session D-Bus
-  --no-wayland        Disable Wayland local popup fallback
-  --no-tmux           Disable active tmux notifications
-  --display-socket P  Additional passive display socket (repeatable)
-  --term-socket P     Raw-VT lock-console --term socket (repeatable)
 
 Send options:
   --topic TOPIC       ntfy topic / channel name
@@ -59,14 +47,14 @@ Send options:
   -a, --app NAME      Application name (default: remote-notify)
   -u, --urgency LVL   low | normal | critical (maps to priority 2 | 3 | 5)
   -c, --category CAT  Freedesktop category (e.g. im.received)
-  -t, --timeout MS    Popup timeout in ms (-1 daemon default, 0 sticky)
+  -t, --timeout MS    Popup timeout in ms (-1 service default, 0 sticky)
   -r, --replaces ID   Replace an existing notification ID
   -A, --action K=LBL  Add interactive action button (repeatable)
   -H, --host HOST     Override source host label
   --stack-tag TAG     Coalesce notifications sharing TAG / sequence_id
   --transient         Mark notification transient (skip inbox by default)
   --via-dbus          Send exclusively over session D-Bus
-  --direct            Deliver directly to Maildir inbox without daemon
+  --direct            Deliver directly to Maildir inbox without the bar
 
 TUI options:
   --inbox DIR         Override Maildir inbox directory
@@ -85,7 +73,6 @@ fn main() -> Result<()> {
             println!("{USAGE}");
             Ok(())
         }
-        "daemon" => cmd_daemon(args.collect()),
         "send" => cmd_send(args.collect()),
         "tui" => cmd_tui(args.collect()),
         "list" => cmd_list(args.collect()),
@@ -103,58 +90,11 @@ fn main() -> Result<()> {
     }
 }
 
-fn cmd_daemon(args: Vec<String>) -> Result<()> {
-    let mut config_path: Option<PathBuf> = None;
-    let mut replace = false;
-    let mut no_dbus = false;
-    let mut no_wayland = false;
-    let mut no_tmux = false;
-    let mut extra_displays: Vec<PathBuf> = Vec::new();
-    let mut extra_terms: Vec<PathBuf> = Vec::new();
-
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--config" => {
-                i += 1;
-                config_path = Some(PathBuf::from(args.get(i).context("missing --config path")?));
-            }
-            "--replace" => replace = true,
-            "--no-dbus" => no_dbus = true,
-            "--no-wayland" => no_wayland = true,
-            "--no-tmux" => no_tmux = true,
-            "--display-socket" => {
-                i += 1;
-                extra_displays.push(PathBuf::from(
-                    args.get(i).context("missing --display-socket path")?,
-                ));
-            }
-            "--term-socket" => {
-                i += 1;
-                extra_terms.push(PathBuf::from(
-                    args.get(i).context("missing --term-socket path")?,
-                ));
-            }
-            "-h" | "--help" => {
-                println!("{USAGE}");
-                return Ok(());
-            }
-            other => bail!("unknown daemon option '{other}'"),
-        }
-        i += 1;
+fn inbox_path(path: Option<PathBuf>) -> Result<PathBuf> {
+    match path {
+        Some(path) => Ok(path),
+        None => Ok(Config::load(None)?.inbox_dir),
     }
-
-    let mut config = Config::load(config_path.as_deref())?;
-    config.display_sockets.extend(extra_displays);
-    config.term_sockets.extend(extra_terms);
-
-    daemon::run(daemon::DaemonOptions {
-        config,
-        replace,
-        no_dbus,
-        no_wayland,
-        no_tmux,
-    })
 }
 
 fn cmd_send(args: Vec<String>) -> Result<()> {
@@ -181,7 +121,8 @@ fn cmd_send(args: Vec<String>) -> Result<()> {
             "-p" | "--priority" => {
                 i += 1;
                 let val = args.get(i).context("missing --priority value")?;
-                let p = parse_priority(val).context("invalid priority (use 1..5 or min|low|default|high|urgent)")?;
+                let p = parse_priority(val)
+                    .context("invalid priority (use 1..5 or min|low|default|high|urgent)")?;
                 notif.priority = p;
                 notif.urgency = Urgency::from_priority(p);
             }
@@ -271,9 +212,9 @@ fn cmd_send(args: Vec<String>) -> Result<()> {
     }
 
     let id = if via_dbus {
-        dbus::send_via_dbus(&notif)?
+        mesh_bus::notifications::send(&notif)?
     } else if direct {
-        let dir = inbox_dir.unwrap_or_else(default_inbox_dir);
+        let dir = inbox_path(inbox_dir)?;
         let inbox = Inbox::open(dir)?;
         let host = notif.host.clone().unwrap_or_else(hostname);
         let app = if notif.app_name.is_empty() {
@@ -289,9 +230,7 @@ fn cmd_send(args: Vec<String>) -> Result<()> {
             .map(str::to_string)
             .unwrap_or_else(|| format!("{host}/{app}"));
         let existing_id = if notif.replaces_id > 0 {
-            inbox
-                .find_by_id(notif.replaces_id, false)?
-                .map(|m| m.id)
+            inbox.find_by_id(notif.replaces_id, false)?.map(|m| m.id)
         } else if let Some(tag) = &notif.stack_tag {
             inbox.find_by_stack_tag(tag)?.map(|m| m.id)
         } else {
@@ -301,11 +240,7 @@ fn cmd_send(args: Vec<String>) -> Result<()> {
         inbox.deliver(id, &notif, &host, &channel, false, existing_id)?;
         id
     } else {
-        match control::send_notification(None, &notif, None) {
-            Ok(id) => id,
-            Err(_) => dbus::send_via_dbus(&notif)
-                .context("neither notify.sock nor session D-Bus notification daemon is reachable")?,
-        }
+        control::send_notification(&notif, mesh_bus::notifications::send)?
     };
     println!("{id}");
     Ok(())
@@ -344,7 +279,7 @@ fn cmd_tui(args: Vec<String>) -> Result<()> {
     }
 
     tui::run(TuiOptions {
-        inbox_dir: inbox_dir.unwrap_or_else(default_inbox_dir),
+        inbox_dir: inbox_path(inbox_dir)?,
         initial_view: view,
         unread_only,
         as_locked_display,
@@ -387,7 +322,7 @@ fn cmd_list(args: Vec<String>) -> Result<()> {
         i += 1;
     }
 
-    let inbox = Inbox::open(inbox_dir.unwrap_or_else(default_inbox_dir))?;
+    let inbox = Inbox::open(inbox_path(inbox_dir)?)?;
     let mut msgs = inbox.list(include_archived)?;
     if unread_only {
         msgs.retain(|m| !m.read);
@@ -450,7 +385,7 @@ fn cmd_show(args: Vec<String>) -> Result<()> {
     }
 
     let id = id.context("show requires <ID>")?;
-    let dir = inbox_dir.unwrap_or_else(default_inbox_dir);
+    let dir = inbox_path(inbox_dir)?;
     let inbox = Inbox::open(dir)?;
     let msg = inbox
         .find_by_id(id, true)?
@@ -482,15 +417,8 @@ fn cmd_show(args: Vec<String>) -> Result<()> {
     }
 
     if mark_read && !msg.read && !msg.archived {
-        if control::call(
-            None,
-            "notify.read",
-            &json::obj(vec![("id", JsonValue::Int(i64::from(id)))]),
-        )
-        .is_err()
-        {
-            let _ = inbox.mark_read(id);
-        }
+        inbox.mark_read(id)?;
+        control::refresh();
     }
     Ok(())
 }
@@ -512,7 +440,10 @@ fn parse_inbox_and_target(args: Vec<String>, name: &str) -> Result<(Option<PathB
         }
         i += 1;
     }
-    Ok((inbox_dir, target.with_context(|| format!("{name} requires <ID>"))?))
+    Ok((
+        inbox_dir,
+        target.with_context(|| format!("{name} requires <ID>"))?,
+    ))
 }
 
 fn cmd_read(args: Vec<String>) -> Result<()> {
@@ -522,17 +453,7 @@ fn cmd_read(args: Vec<String>) -> Result<()> {
     } else {
         target.parse().context("invalid notification ID")?
     };
-    if inbox_dir.is_none()
-        && control::call(
-            None,
-            "notify.read",
-            &json::obj(vec![("id", JsonValue::Int(i64::from(rpc_id)))]),
-        )
-        .is_ok()
-    {
-        return Ok(());
-    }
-    let inbox = Inbox::open(inbox_dir.unwrap_or_else(default_inbox_dir))?;
+    let inbox = Inbox::open(inbox_path(inbox_dir)?)?;
     if target == "all" {
         inbox.mark_all_read(None)?;
     } else {
@@ -541,66 +462,40 @@ fn cmd_read(args: Vec<String>) -> Result<()> {
             bail!("notification #{id} not found");
         }
     }
+    control::refresh();
     Ok(())
 }
 
 fn cmd_unread(args: Vec<String>) -> Result<()> {
     let (inbox_dir, target) = parse_inbox_and_target(args, "unread")?;
     let id: u32 = target.parse().context("invalid notification ID")?;
-    if inbox_dir.is_none()
-        && control::call(
-            None,
-            "notify.unread",
-            &json::obj(vec![("id", JsonValue::Int(i64::from(id)))]),
-        )
-        .is_ok()
-    {
-        return Ok(());
-    }
-    let inbox = Inbox::open(inbox_dir.unwrap_or_else(default_inbox_dir))?;
+    let inbox = Inbox::open(inbox_path(inbox_dir)?)?;
     if !inbox.mark_unread(id)? {
         bail!("notification #{id} not found");
     }
+    control::refresh();
     Ok(())
 }
 
 fn cmd_archive(args: Vec<String>) -> Result<()> {
     let (inbox_dir, target) = parse_inbox_and_target(args, "archive")?;
     let id: u32 = target.parse().context("invalid notification ID")?;
-    if inbox_dir.is_none()
-        && control::call(
-            None,
-            "notify.archive",
-            &json::obj(vec![("id", JsonValue::Int(i64::from(id)))]),
-        )
-        .is_ok()
-    {
-        return Ok(());
-    }
-    let inbox = Inbox::open(inbox_dir.unwrap_or_else(default_inbox_dir))?;
+    let inbox = Inbox::open(inbox_path(inbox_dir)?)?;
     if !inbox.archive(id)? {
         bail!("notification #{id} not found");
     }
+    control::refresh();
     Ok(())
 }
 
 fn cmd_delete(args: Vec<String>) -> Result<()> {
     let (inbox_dir, target) = parse_inbox_and_target(args, "delete")?;
     let id: u32 = target.parse().context("invalid notification ID")?;
-    if inbox_dir.is_none()
-        && control::call(
-            None,
-            "notify.delete",
-            &json::obj(vec![("id", JsonValue::Int(i64::from(id)))]),
-        )
-        .is_ok()
-    {
-        return Ok(());
-    }
-    let inbox = Inbox::open(inbox_dir.unwrap_or_else(default_inbox_dir))?;
+    let inbox = Inbox::open(inbox_path(inbox_dir)?)?;
     if !inbox.delete(id)? {
         bail!("notification #{id} not found");
     }
+    control::refresh();
     Ok(())
 }
 
@@ -611,11 +506,7 @@ fn cmd_dismiss(args: Vec<String>) -> Result<()> {
         [one] => one.parse().context("invalid notification ID")?,
         _ => bail!("usage: remote-notify dismiss [ID|all]"),
     };
-    control::call(
-        None,
-        "notify.dismiss",
-        &json::obj(vec![("id", JsonValue::Int(i64::from(id)))]),
-    )?;
+    control::target(id, None)?;
     Ok(())
 }
 
@@ -624,14 +515,7 @@ fn cmd_action(args: Vec<String>) -> Result<()> {
         bail!("usage: remote-notify action <ID> <KEY>");
     }
     let id: u32 = args[0].parse().context("invalid notification ID")?;
-    control::call(
-        None,
-        "notify.action",
-        &json::obj(vec![
-            ("id", JsonValue::Int(i64::from(id))),
-            ("key", JsonValue::Str(args[1].clone())),
-        ]),
-    )?;
+    control::target(id, Some(&args[1]))?;
     Ok(())
 }
 
@@ -653,28 +537,20 @@ fn cmd_status(args: Vec<String>) -> Result<()> {
             other => bail!("unknown status option '{other}'"),
         }
     }
-    let status = control::call(None, "notify.status", &json::obj(vec![]))?;
+    let wire::Status {
+        unread,
+        total,
+        locked_displays: locked,
+        wayland,
+        tmux,
+        dbus,
+    } = control::status()?;
     if json_out {
-        println!("{}", status.to_json_string());
+        println!(
+            "{}",
+            json::status_value(unread, total, locked, wayland, tmux, dbus).to_json_string()
+        );
     } else {
-        let unread = status.get("unread").and_then(JsonValue::as_u64).unwrap_or(0);
-        let total = status.get("total").and_then(JsonValue::as_u64).unwrap_or(0);
-        let locked = status
-            .get("locked_displays")
-            .and_then(JsonValue::as_u64)
-            .unwrap_or(0);
-        let wayland = status
-            .get("wayland")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let tmux = status
-            .get("tmux")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
-        let dbus = status
-            .get("dbus")
-            .and_then(JsonValue::as_bool)
-            .unwrap_or(false);
         println!(
             "unread={unread}\ttotal={total}\tlocked_displays={locked}\twayland={wayland}\ttmux={tmux}\tdbus={dbus}"
         );
@@ -747,10 +623,12 @@ fn cmd_events(args: Vec<String>) -> Result<()> {
                 Err(e) => return Err(e.into()),
             }
         }
-        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
-            let line: Vec<u8> = buf.drain(..=pos).collect();
-            stdout.write_all(&line)?;
-            stdout.flush()?;
+        while let Some(end) = lock_common::fval_rpc::probe_record_end(&buf, wire::MAX_FRAME)? {
+            if let wire::Message::Publish(n) = wire::decode(&buf[..end])? {
+                writeln!(stdout, "{}", json::event(n))?;
+                stdout.flush()?;
+            }
+            buf.drain(..end);
         }
         if eof {
             return Ok(());

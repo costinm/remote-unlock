@@ -102,7 +102,8 @@ fn cmd_hub(args: &[String]) -> Result<()> {
             }
             "--control-socket" => {
                 i += 1;
-                cfg.control_socket = PathBuf::from(args.get(i).context("missing --control-socket")?);
+                cfg.control_socket =
+                    PathBuf::from(args.get(i).context("missing --control-socket")?);
             }
             "--rtp-out" => {
                 i += 1;
@@ -153,11 +154,15 @@ fn cmd_hub(args: &[String]) -> Result<()> {
             }
             "--utterance-dir" => {
                 i += 1;
-                cfg.utterance_dir = Some(PathBuf::from(args.get(i).context("missing --utterance-dir")?));
+                cfg.utterance_dir = Some(PathBuf::from(
+                    args.get(i).context("missing --utterance-dir")?,
+                ));
             }
             "--transcript-out" => {
                 i += 1;
-                cfg.transcript_out = Some(PathBuf::from(args.get(i).context("missing --transcript-out")?));
+                cfg.transcript_out = Some(PathBuf::from(
+                    args.get(i).context("missing --transcript-out")?,
+                ));
             }
             other => bail!("unknown hub flag {other:?}"),
         }
@@ -227,8 +232,9 @@ fn cmd_send(args: &[String]) -> Result<()> {
             "--kind" => {
                 i += 1;
                 let raw = args.get(i).context("missing --kind")?;
-                kind = SourceKind::parse(raw)
-                    .with_context(|| format!("invalid --kind {raw:?} (expected headset|array|phone|host)"))?;
+                kind = SourceKind::parse(raw).with_context(|| {
+                    format!("invalid --kind {raw:?} (expected headset|array|phone|host)")
+                })?;
             }
             "--ssrc" => {
                 i += 1;

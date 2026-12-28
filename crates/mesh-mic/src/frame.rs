@@ -31,12 +31,7 @@ pub fn ssrc_for_id(id: &str) -> u32 {
 }
 
 /// Encode a 320-sample PCM16 frame into an RFC 3550 RTP datagram.
-pub fn encode_rtp_pcm16(
-    header: RtpHeader,
-    samples: &[i16],
-    big_endian: bool,
-    out: &mut Vec<u8>,
-) {
+pub fn encode_rtp_pcm16(header: RtpHeader, samples: &[i16], big_endian: bool, out: &mut Vec<u8>) {
     out.clear();
     out.reserve(12 + samples.len() * 2);
     out.push(0x80);

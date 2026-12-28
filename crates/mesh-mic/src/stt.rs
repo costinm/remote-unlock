@@ -75,11 +75,7 @@ pub fn write_wav_16k_mono(path: &Path, samples: &[i16]) -> Result<()> {
     Ok(())
 }
 
-pub fn transcribe_wyoming(
-    addr: &str,
-    language: Option<&str>,
-    samples: &[i16],
-) -> Result<String> {
+pub fn transcribe_wyoming(addr: &str, language: Option<&str>, samples: &[i16]) -> Result<String> {
     let mut stream =
         TcpStream::connect(addr).with_context(|| format!("connect Wyoming ASR at {addr}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -180,9 +176,9 @@ impl SttWorker {
                     seq += 1;
                     let duration_ms = (utt.samples.len() as u64 * 1000) / u64::from(SAMPLE_RATE);
 
-                    let saved_wav = utterance_dir.as_ref().map(|dir| {
-                        dir.join(format!("utt-{}-{seq}.wav", now_unix_secs()))
-                    });
+                    let saved_wav = utterance_dir
+                        .as_ref()
+                        .map(|dir| dir.join(format!("utt-{}-{seq}.wav", now_unix_secs())));
                     if let Some(path) = &saved_wav {
                         if let Err(err) = write_wav_16k_mono(path, &utt.samples) {
                             eprintln!("mesh-mic: save WAV {}: {err:#}", path.display());
@@ -236,10 +232,8 @@ impl SttWorker {
                                 );
                                 if let Some(path) = &transcript_out {
                                     if let Ok(line) = serde_json::to_string(&rec) {
-                                        if let Ok(mut f) = OpenOptions::new()
-                                            .create(true)
-                                            .append(true)
-                                            .open(path)
+                                        if let Ok(mut f) =
+                                            OpenOptions::new().create(true).append(true).open(path)
                                         {
                                             let _ = writeln!(f, "{line}");
                                         }

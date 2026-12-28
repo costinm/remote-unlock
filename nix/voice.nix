@@ -1,14 +1,5 @@
 { pkgs, remoteUnlock }:
 let
-  sttHelper = pkgs.runCommand "mesh-stt-helper" {
-    nativeBuildInputs = [ pkgs.makeWrapper ];
-  } ''
-    mkdir -p "$out/bin"
-    install -m 0755 ${../scripts/mesh-stt} "$out/bin/mesh-stt"
-    wrapProgram "$out/bin/mesh-stt" \
-      --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.curl pkgs.python3 pkgs.whisper-cpp ]}
-  '';
-
   # Lean satellite bundle: Pi Wyoming satellite + librespot + mesh-mic.
   voice-satellite = pkgs.symlinkJoin {
     name = "mesh-voice-satellite";
@@ -19,7 +10,7 @@ let
     ];
   };
 
-  # Linux voice hub bundle: mesh-mic + wyoming-openwakeword + whisper-cpp + librespot + curl/STT helpers.
+  # Linux voice hub bundle.
   voice-hub = pkgs.symlinkJoin {
     name = "mesh-voice-hub";
     paths = [
@@ -28,7 +19,6 @@ let
       pkgs.whisper-cpp
       pkgs.librespot
       pkgs.curl
-      sttHelper
     ];
   };
 in

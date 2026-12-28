@@ -10,7 +10,7 @@ use anyhow::{bail, ensure, Context, Result};
 use gate::{GateServer, GateView};
 use lock_common::{
     ipc,
-    local::{self, Local},
+    local::{self, Local, LockRequests},
     request_unlock, term,
     vt::{Approval, LocalAuth},
 };
@@ -292,7 +292,9 @@ fn run_supervisor(preview: bool, args: &[OsString]) -> Result<()> {
         // Approved! Clear VT, restore clean termios, and attach to full user tmux.
         let _ = saved_tty.restore();
         let _ = reset_terminal(is_vt);
-        let _ = ui::run_user_tmux(&user_spec);
+        if let Err(err) = run_user_session(&user_spec, preview) {
+            eprintln!("lock-tmux: {err:#}");
+        }
         let _ = saved_tty.restore();
         let _ = reset_terminal(is_vt);
 
@@ -302,6 +304,37 @@ fn run_supervisor(preview: bool, args: &[OsString]) -> Result<()> {
     }
 
     let _ = saved_tty.restore();
+    Ok(())
+}
+
+fn run_user_session(spec: &UserTmuxSpec, preview: bool) -> Result<()> {
+    let mut requests = if preview {
+        None
+    } else {
+        LockRequests::bind()
+            .inspect_err(|err| {
+                eprintln!("lock-tmux: remote relock unavailable: {err:#}");
+            })
+            .ok()
+    };
+    let mut client = ui::attach_user_tmux(spec)?;
+    while client.try_wait()?.is_none() {
+        let mut relock = STOP.load(Ordering::Relaxed);
+        if let Some(requests) = &mut requests {
+            requests.poll(|| {
+                relock = true;
+                true
+            });
+        }
+        if relock {
+            // Signal just this VT's attach client. The tmux server and any
+            // clients on other terminals keep running.
+            unsafe { libc::kill(client.id() as libc::pid_t, libc::SIGTERM) };
+            ui::wait_child_exit(&mut client, Duration::from_millis(250));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
     Ok(())
 }
 
@@ -460,8 +493,9 @@ fn build_gate_view(
         },
         None => GateView {
             challenge: None,
-            prompt: "Awaiting remote unlock (`unlock` over SSH; enroll local PIN with `unlock pin`)"
-                .into(),
+            prompt:
+                "Awaiting remote unlock (`unlock` over SSH; enroll local PIN with `unlock pin`)"
+                    .into(),
             hint: format!("Locked UI active ({prefix} 0..2 windows)"),
             screen: st.screen.clone(),
             mic: st.mic.clone(),
@@ -494,7 +528,10 @@ fn run_status_cli(args: &[OsString]) -> Result<()> {
             "--mic" => mic = Some(next_str(&mut i, flag)?),
             "--unread" => {
                 let raw = next_str(&mut i, flag)?;
-                unread = Some(raw.parse().context("--unread must be a non-negative integer")?);
+                unread = Some(
+                    raw.parse()
+                        .context("--unread must be a non-negative integer")?,
+                );
             }
             _ => bail!("unknown status flag {flag:?}"),
         }
@@ -537,7 +574,9 @@ fn run_lock_pane_cli(args: &[OsString]) -> Result<()> {
         match args[i].to_str() {
             Some("--gate") => {
                 i += 1;
-                gate = Some(PathBuf::from(args.get(i).context("--gate requires a path")?));
+                gate = Some(PathBuf::from(
+                    args.get(i).context("--gate requires a path")?,
+                ));
             }
             Some("--prefix") => {
                 i += 1;
@@ -612,8 +651,7 @@ impl PrivateWorkDir {
         let _dir = local::directory(true)?;
         let base = lock_common::runtime::path()?.join(local::DIR_NAME);
         let mut rand_bytes = [0u8; 8];
-        let _ = std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut rand_bytes));
+        let _ = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut rand_bytes));
         let suffix: u64 = u64::from_le_bytes(rand_bytes);
         let path = base.join(format!("lock-tmux-{}-{suffix:016x}", std::process::id()));
         fs::DirBuilder::new()

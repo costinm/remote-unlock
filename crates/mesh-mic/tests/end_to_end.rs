@@ -125,7 +125,10 @@ fn wait_for_status(ctrl: &Path, expected_id: &str) {
             let found = val
                 .get("sources")
                 .and_then(|s| s.as_array())
-                .is_some_and(|arr| arr.iter().any(|s| s.get("id").and_then(|v| v.as_str()) == Some(expected_id)));
+                .is_some_and(|arr| {
+                    arr.iter()
+                        .any(|s| s.get("id").and_then(|v| v.as_str()) == Some(expected_id))
+                });
             if found {
                 return;
             }
@@ -175,9 +178,27 @@ fn rtp_room_handoff_headset_priority_and_locker_state() {
     let hs_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     hs_sock.set_nonblocking(true).unwrap();
 
-    let office_ssrc = send_hello(&office_sock, hub.rtp_addr, "office-esp32", "office", SourceKind::Array);
-    let kitchen_ssrc = send_hello(&kitchen_sock, hub.rtp_addr, "kitchen-esp32", "kitchen", SourceKind::Array);
-    let hs_ssrc = send_hello(&hs_sock, hub.rtp_addr, "bt-headset", "mobile", SourceKind::Headset);
+    let office_ssrc = send_hello(
+        &office_sock,
+        hub.rtp_addr,
+        "office-esp32",
+        "office",
+        SourceKind::Array,
+    );
+    let kitchen_ssrc = send_hello(
+        &kitchen_sock,
+        hub.rtp_addr,
+        "kitchen-esp32",
+        "kitchen",
+        SourceKind::Array,
+    );
+    let hs_ssrc = send_hello(
+        &hs_sock,
+        hub.rtp_addr,
+        "bt-headset",
+        "mobile",
+        SourceKind::Headset,
+    );
 
     wait_for_status(&ctrl_sock, "office-esp32");
     wait_for_status(&ctrl_sock, "kitchen-esp32");
@@ -188,12 +209,23 @@ fn rtp_room_handoff_headset_priority_and_locker_state() {
 
     // 1. Off by default: sending audio before enable produces silence and MicState::Off.
     for _ in 0..8 {
-        send_tone(&office_sock, hub.rtp_addr, office_ssrc, &mut seq_o, &mut ph_o, 600.0, -14.0);
+        send_tone(
+            &office_sock,
+            hub.rtp_addr,
+            office_ssrc,
+            &mut seq_o,
+            &mut ph_o,
+            600.0,
+            -14.0,
+        );
         std::thread::sleep(Duration::from_millis(20));
     }
     let (_, non_silent_off) = drain_rtp_out(&out_rx);
     assert!(!non_silent_off, "audio must not leak before enable");
-    assert_eq!(read_at(&state_file, now_unix_secs(), 10).state, MicState::Off);
+    assert_eq!(
+        read_at(&state_file, now_unix_secs(), 10).state,
+        MicState::Off
+    );
 
     // 2. Enable office + kitchen: office is louder -> office InUse, kitchen Armed.
     call_socket(
@@ -209,22 +241,44 @@ fn rtp_room_handoff_headset_priority_and_locker_state() {
     let mut got_office_active = false;
     let mut got_non_silent = false;
     for _ in 0..25 {
-        send_tone(&office_sock, hub.rtp_addr, office_ssrc, &mut seq_o, &mut ph_o, 600.0, -14.0);
-        send_tone(&kitchen_sock, hub.rtp_addr, kitchen_ssrc, &mut seq_k, &mut ph_k, 500.0, -28.0);
+        send_tone(
+            &office_sock,
+            hub.rtp_addr,
+            office_ssrc,
+            &mut seq_o,
+            &mut ph_o,
+            600.0,
+            -14.0,
+        );
+        send_tone(
+            &kitchen_sock,
+            hub.rtp_addr,
+            kitchen_ssrc,
+            &mut seq_k,
+            &mut ph_k,
+            500.0,
+            -28.0,
+        );
         std::thread::sleep(Duration::from_millis(20));
         drain_latest_notice(&office_sock, &mut office_notice);
         drain_latest_notice(&kitchen_sock, &mut kitchen_notice);
         let (_, ns) = drain_rtp_out(&out_rx);
         got_non_silent |= ns;
         if office_notice.as_ref().is_some_and(|n| n.armed && n.in_use)
-            && kitchen_notice.as_ref().is_some_and(|n| n.armed && !n.in_use)
+            && kitchen_notice
+                .as_ref()
+                .is_some_and(|n| n.armed && !n.in_use)
+            && read_at(&state_file, now_unix_secs(), 10).label.as_deref() == Some("office-esp32")
         {
             got_office_active = true;
             break;
         }
     }
     assert!(got_office_active, "office should become in_use and kitchen armed: office={office_notice:?} kitchen={kitchen_notice:?}");
-    assert!(got_non_silent, "expected non-silent RTP frames on --rtp-out");
+    assert!(
+        got_non_silent,
+        "expected non-silent RTP frames on --rtp-out"
+    );
     let st = read_at(&state_file, now_unix_secs(), 10);
     assert_eq!(st.state, MicState::InUse);
     assert_eq!(st.label.as_deref(), Some("office-esp32"));
@@ -232,19 +286,39 @@ fn rtp_room_handoff_headset_priority_and_locker_state() {
     // 3. Kitchen becomes louder by > 8 dB -> handoff shifts InUse from office to kitchen.
     let mut handoff_ok = false;
     for _ in 0..35 {
-        send_tone(&office_sock, hub.rtp_addr, office_ssrc, &mut seq_o, &mut ph_o, 600.0, -24.0);
-        send_tone(&kitchen_sock, hub.rtp_addr, kitchen_ssrc, &mut seq_k, &mut ph_k, 500.0, -10.0);
+        send_tone(
+            &office_sock,
+            hub.rtp_addr,
+            office_ssrc,
+            &mut seq_o,
+            &mut ph_o,
+            600.0,
+            -24.0,
+        );
+        send_tone(
+            &kitchen_sock,
+            hub.rtp_addr,
+            kitchen_ssrc,
+            &mut seq_k,
+            &mut ph_k,
+            500.0,
+            -10.0,
+        );
         std::thread::sleep(Duration::from_millis(20));
         drain_latest_notice(&office_sock, &mut office_notice);
         drain_latest_notice(&kitchen_sock, &mut kitchen_notice);
         if kitchen_notice.as_ref().is_some_and(|n| n.in_use)
             && office_notice.as_ref().is_some_and(|n| n.armed && !n.in_use)
+            && read_at(&state_file, now_unix_secs(), 10).label.as_deref() == Some("kitchen-esp32")
         {
             handoff_ok = true;
             break;
         }
     }
-    assert!(handoff_ok, "expected handoff to kitchen: office={office_notice:?} kitchen={kitchen_notice:?}");
+    assert!(
+        handoff_ok,
+        "expected handoff to kitchen: office={office_notice:?} kitchen={kitchen_notice:?}"
+    );
     assert_eq!(
         read_at(&state_file, now_unix_secs(), 10).label.as_deref(),
         Some("kitchen-esp32")
@@ -261,19 +335,41 @@ fn rtp_room_handoff_headset_priority_and_locker_state() {
     let mut hs_notice = None;
     let mut headset_won = false;
     for _ in 0..25 {
-        send_tone(&kitchen_sock, hub.rtp_addr, kitchen_ssrc, &mut seq_k, &mut ph_k, 500.0, -10.0);
-        send_tone(&hs_sock, hub.rtp_addr, hs_ssrc, &mut seq_h, &mut ph_h, 700.0, -24.0);
+        send_tone(
+            &kitchen_sock,
+            hub.rtp_addr,
+            kitchen_ssrc,
+            &mut seq_k,
+            &mut ph_k,
+            500.0,
+            -10.0,
+        );
+        send_tone(
+            &hs_sock,
+            hub.rtp_addr,
+            hs_ssrc,
+            &mut seq_h,
+            &mut ph_h,
+            700.0,
+            -24.0,
+        );
         std::thread::sleep(Duration::from_millis(20));
         drain_latest_notice(&hs_sock, &mut hs_notice);
         drain_latest_notice(&kitchen_sock, &mut kitchen_notice);
         if hs_notice.as_ref().is_some_and(|n| n.in_use)
-            && kitchen_notice.as_ref().is_some_and(|n| n.armed && !n.in_use)
+            && kitchen_notice
+                .as_ref()
+                .is_some_and(|n| n.armed && !n.in_use)
+            && read_at(&state_file, now_unix_secs(), 10).label.as_deref() == Some("bt-headset")
         {
             headset_won = true;
             break;
         }
     }
-    assert!(headset_won, "headset should preempt room mic: hs={hs_notice:?} kitchen={kitchen_notice:?}");
+    assert!(
+        headset_won,
+        "headset should preempt room mic: hs={hs_notice:?} kitchen={kitchen_notice:?}"
+    );
     assert_eq!(
         read_at(&state_file, now_unix_secs(), 10).label.as_deref(),
         Some("bt-headset")
@@ -288,7 +384,15 @@ fn rtp_room_handoff_headset_priority_and_locker_state() {
     .unwrap();
     let mut fallback_ok = false;
     for _ in 0..25 {
-        send_tone(&kitchen_sock, hub.rtp_addr, kitchen_ssrc, &mut seq_k, &mut ph_k, 500.0, -10.0);
+        send_tone(
+            &kitchen_sock,
+            hub.rtp_addr,
+            kitchen_ssrc,
+            &mut seq_k,
+            &mut ph_k,
+            500.0,
+            -10.0,
+        );
         std::thread::sleep(Duration::from_millis(20));
         drain_latest_notice(&hs_sock, &mut hs_notice);
         drain_latest_notice(&kitchen_sock, &mut kitchen_notice);
@@ -299,7 +403,10 @@ fn rtp_room_handoff_headset_priority_and_locker_state() {
             break;
         }
     }
-    assert!(fallback_ok, "should fall back to kitchen when headset disabled");
+    assert!(
+        fallback_ok,
+        "should fall back to kitchen when headset disabled"
+    );
 
     hub.stop();
 }
@@ -372,7 +479,10 @@ fn wyoming_tcp_ingest_obeys_arming_and_routes_audio() {
     }
     let (_, non_silent_before) = drain_rtp_out(&out_rx);
     assert!(!non_silent_before);
-    assert_eq!(read_at(&state_file, now_unix_secs(), 10).state, MicState::Off);
+    assert_eq!(
+        read_at(&state_file, now_unix_secs(), 10).state,
+        MicState::Off
+    );
 
     // Enable wyoming-sat -> active in_use + non-silent RTP output.
     call_socket(
@@ -397,7 +507,10 @@ fn wyoming_tcp_ingest_obeys_arming_and_routes_audio() {
         }
     }
     assert!(active, "wyoming-sat should become InUse after enable");
-    assert!(non_silent_after, "expected routed Wyoming audio on --rtp-out");
+    assert!(
+        non_silent_after,
+        "expected routed Wyoming audio on --rtp-out"
+    );
 
     drop(stream);
     hub.stop();
@@ -535,7 +648,10 @@ fn wake_word_triggers_utterance_and_wyoming_asr_transcript() {
             break;
         }
     }
-    assert!(saw_in_use, "locker state should transition to InUse on wake detection");
+    assert!(
+        saw_in_use,
+        "locker state should transition to InUse on wake detection"
+    );
 
     // Continue a few speech frames, then send silence to end utterance.
     for _ in 0..4 {
@@ -581,7 +697,10 @@ fn wake_word_triggers_utterance_and_wyoming_asr_transcript() {
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    assert!(got_transcript, "expected ASR transcript from wake-triggered utterance");
+    assert!(
+        got_transcript,
+        "expected ASR transcript from wake-triggered utterance"
+    );
 
     let status = call_socket(&ctrl_sock, &ControlRequest::Status).unwrap();
     assert_eq!(

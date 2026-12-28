@@ -50,9 +50,7 @@ fn install_signals() -> io::Result<()> {
 
 fn winsize(fd: libc::c_int) -> (u16, u16) {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0
-        && ws.ws_row > 0
-        && ws.ws_col > 0
+    if unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_row > 0 && ws.ws_col > 0
     {
         (ws.ws_row, ws.ws_col)
     } else {
@@ -107,10 +105,7 @@ fn draw_waiting(socket: &Path) -> io::Result<()> {
         "  Connect via:  tmux-deck unix:{}\r\n",
         socket.display()
     )?;
-    write!(
-        out,
-        "                or: ssh -T <host> lock-tmux term\r\n"
-    )?;
+    write!(out, "                or: ssh -T <host> lock-tmux term\r\n")?;
     out.flush()
 }
 

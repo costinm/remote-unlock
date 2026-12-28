@@ -312,7 +312,10 @@ pub fn run_lock_pane(gate_sock: &Path, prefix: &str) -> Result<()> {
 fn draw_pane(view: &GateView, prefix: &str) -> io::Result<()> {
     let mut out = io::stdout().lock();
     write!(out, "\x1b[0m\x1b[2J\x1b[H\x1b[?25l")?;
-    write!(out, "\r\n  \x1b[1;37;44m  LOCAL LOCK SCREEN  \x1b[0m\r\n\r\n")?;
+    write!(
+        out,
+        "\r\n  \x1b[1;37;44m  LOCAL LOCK SCREEN  \x1b[0m\r\n\r\n"
+    )?;
     if let Some(ch) = &view.challenge {
         write!(out, "  \x1b[1;33m{ch}\x1b[0m\r\n\r\n")?;
     }

@@ -14,9 +14,7 @@ use std::{
 
 pub const UI_SESSION: &str = "ui";
 
-const ALLOWED_PREFIXES: &[&str] = &[
-    "C-]", "C-a", "C-b", "C-g", "C-u", "C-\\", "C-^", "C-Space",
-];
+const ALLOWED_PREFIXES: &[&str] = &["C-]", "C-a", "C-b", "C-g", "C-u", "C-\\", "C-^", "C-Space"];
 
 pub fn validate_prefix(prefix: &str) -> Result<&'static str> {
     for &allowed in ALLOWED_PREFIXES {
@@ -36,11 +34,7 @@ pub fn validate_prefix(prefix: &str) -> Result<&'static str> {
 /// - strict navigation-only allowlist under the configured prefix
 /// - pane escapes, renaming, passthrough, clipboard, mouse, and built-in lock disabled
 /// - protected top status bar reading only sanitized `@` user options
-pub fn render_locked_config(
-    self_exe: &Path,
-    prefix: &str,
-    window_count: usize,
-) -> Result<String> {
+pub fn render_locked_config(self_exe: &Path, prefix: &str, window_count: usize) -> Result<String> {
     let prefix = validate_prefix(prefix)?;
     let exe_str = self_exe
         .to_str()
@@ -63,7 +57,9 @@ pub fn render_locked_config(
     cfg.push_str("set -g base-index 0\n");
     cfg.push_str("set -g pane-base-index 0\n");
     cfg.push_str("set -g renumber-windows off\n");
-    cfg.push_str("\n# Disable pane-to-terminal escapes, renaming, clipboard, mouse, built-in lock.\n");
+    cfg.push_str(
+        "\n# Disable pane-to-terminal escapes, renaming, clipboard, mouse, built-in lock.\n",
+    );
     cfg.push_str("set -g mouse off\n");
     cfg.push_str("set -g allow-passthrough off\n");
     cfg.push_str("set -g allow-rename off\n");
@@ -120,8 +116,14 @@ pub fn render_locked_config(
 
 #[derive(Clone, Debug)]
 pub enum RemoteWindow {
-    TermSock { path: PathBuf, status_sock: PathBuf },
-    Command { argv: Vec<OsString>, read_only: bool },
+    TermSock {
+        path: PathBuf,
+        status_sock: PathBuf,
+    },
+    Command {
+        argv: Vec<OsString>,
+        read_only: bool,
+    },
 }
 
 pub struct UiServer {
@@ -320,7 +322,7 @@ pub struct UserTmuxSpec {
 
 /// Attaches the foreground VT/PTY to the full-capability user tmux server,
 /// creating the session if it does not already exist.
-pub fn run_user_tmux(spec: &UserTmuxSpec) -> Result<()> {
+pub fn attach_user_tmux(spec: &UserTmuxSpec) -> Result<Child> {
     let mut cmd = Command::new(&spec.tmux_bin);
     cmd.env_remove("TMUX").env_remove("TMUX_PANE");
     if let Some(conf) = &spec.config {
@@ -335,9 +337,7 @@ pub fn run_user_tmux(spec: &UserTmuxSpec) -> Result<()> {
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-    let mut child = cmd.spawn().context("attach user tmux")?;
-    let _ = child.wait();
-    Ok(())
+    cmd.spawn().context("attach user tmux")
 }
 
 fn tmux_cmd(bin: &Path, socket: Option<&Path>) -> Command {
@@ -396,7 +396,10 @@ mod tests {
             "run-shell",
             "#(",
         ] {
-            assert!(!cfg.contains(forbidden), "unexpected directive: {forbidden}");
+            assert!(
+                !cfg.contains(forbidden),
+                "unexpected directive: {forbidden}"
+            );
         }
     }
 }

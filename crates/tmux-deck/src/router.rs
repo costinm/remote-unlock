@@ -17,7 +17,9 @@ pub fn parse_prefix(spec: &str) -> Result<u8> {
         "ctrl-\\" => Ok(0x1c),
         "ctrl-^" => Ok(0x1e),
         "ctrl-g" => Ok(0x07),
-        _ => bail!("unsupported prefix '{spec}' (use ctrl-], ctrl-u, ctrl-a, ctrl-\\, ctrl-^, or ctrl-g)"),
+        _ => bail!(
+            "unsupported prefix '{spec}' (use ctrl-], ctrl-u, ctrl-a, ctrl-\\, ctrl-^, or ctrl-g)"
+        ),
     }
 }
 
@@ -103,7 +105,10 @@ mod tests {
         assert_eq!(r.active(), 0);
 
         // Unavailable target is ignored without changing focus.
-        assert_eq!(r.feed(b"\x1d5x", |t| t <= 1), vec![Action::Write(0, b"x".to_vec())]);
+        assert_eq!(
+            r.feed(b"\x1d5x", |t| t <= 1),
+            vec![Action::Write(0, b"x".to_vec())]
+        );
         assert_eq!(r.active(), 0);
 
         // Quit chord stops processing further bytes.

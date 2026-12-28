@@ -16,6 +16,7 @@ use std::{
 };
 
 pub const SOCKET: &str = "display.sock";
+pub const NOTIFICATION_SOCKET: &str = "lock-notifications.sock";
 pub const PREVIEW_SOCKET: &str = "display-preview.sock";
 
 pub enum Mode {
@@ -23,6 +24,7 @@ pub enum Mode {
     Preview,
     Passive,
     PassivePreview,
+    Notifications,
 }
 
 impl Mode {
@@ -30,11 +32,15 @@ impl Mode {
         match self {
             Self::Lock | Self::Passive => SOCKET,
             Self::Preview | Self::PassivePreview => PREVIEW_SOCKET,
+            Self::Notifications => NOTIFICATION_SOCKET,
         }
     }
 
     pub fn passive(&self) -> bool {
-        matches!(self, Self::Passive | Self::PassivePreview)
+        matches!(
+            self,
+            Self::Passive | Self::PassivePreview | Self::Notifications
+        )
     }
 }
 const MAX_FRAME: usize = 4096;

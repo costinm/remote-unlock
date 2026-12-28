@@ -127,11 +127,7 @@ async fn handle_client(
     Ok(())
 }
 
-async fn dispatch_request(
-    req: ControlRequest,
-    bluez: &BluezManager,
-    pump: &AudioPump,
-) -> String {
+async fn dispatch_request(req: ControlRequest, bluez: &BluezManager, pump: &AudioPump) -> String {
     match req {
         ControlRequest::Status => match bluez.adapter_status().await {
             Ok(adapter) => ok_json(StatusPayload {
@@ -194,7 +190,9 @@ async fn dispatch_request(
                 freq_hz,
                 duration: Duration::from_millis(duration_ms.clamp(100, 10_000)),
             }) {
-                Ok(()) => ok_json(serde_json::json!({ "playing": true, "freq_hz": freq_hz, "duration_ms": duration_ms })),
+                Ok(()) => ok_json(
+                    serde_json::json!({ "playing": true, "freq_hz": freq_hz, "duration_ms": duration_ms }),
+                ),
                 Err(err) => err_json(&format!("{err:#}")),
             }
         }
@@ -243,7 +241,10 @@ pub fn call_socket(socket_path: &Path, req: &ControlRequest) -> Result<serde_jso
             .unwrap_or("unknown error");
         anyhow::bail!("{msg}");
     }
-    Ok(val.get("result").cloned().unwrap_or(serde_json::Value::Null))
+    Ok(val
+        .get("result")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null))
 }
 
 /// Helper to make `DeviceInfo` easily printable from raw JSON on CLI.
@@ -254,7 +255,11 @@ pub fn format_device_line(dev: &serde_json::Value) -> String {
         .and_then(|v| v.as_str())
         .or_else(|| dev.get("alias").and_then(|v| v.as_str()))
         .unwrap_or("<unnamed>");
-    let audio = if dev.get("is_audio").and_then(|v| v.as_bool()).unwrap_or(false) {
+    let audio = if dev
+        .get("is_audio")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         "audio"
     } else {
         "other"
@@ -264,7 +269,11 @@ pub fn format_device_line(dev: &serde_json::Value) -> String {
     } else {
         ""
     };
-    let connected = if dev.get("connected").and_then(|v| v.as_bool()).unwrap_or(false) {
+    let connected = if dev
+        .get("connected")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         " connected"
     } else {
         ""

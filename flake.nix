@@ -1,5 +1,5 @@
 {
-  description = "Static Wayland/VT lockers, security-context launcher, and opt-in labwc/browser UI profiles";
+  description = "Wayland bar and lock, remote input and audio, and single-user console greeter";
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
   outputs = { self, nixpkgs }:
     let
@@ -15,31 +15,40 @@
             fileset = pkgs.lib.fileset.unions [
               ./Cargo.toml
               ./Cargo.lock
+              ./examples/bar.toml
+              ./examples/bar-mesh-init.toml
               (pkgs.lib.fileset.fileFilter (file: !(pkgs.lib.hasSuffix ".pyc" file.name)) ./crates)
             ];
           };
           cargoLock.lockFile = ./Cargo.lock;
-          cargoBuildFlags = [ "-p" "lock-common" "-p" "lock-console" "-p" "lock-tmux" "-p" "lock-wayland" "-p" "lock-greeter" "-p" "tmux-deck" "-p" "wayland-launch" "-p" "remote-notify" "-p" "remote-audio" "-p" "mesh-mic" ];
+          cargoLock.outputHashes."fval-0.1.0" = "sha256-BDnTHF1JSB/lXQoMnG8T96sH289LCRJxNzmZiE86yt4=";
+          cargoBuildFlags = [ "-p" "lock-common" "-p" "lock-console" "-p" "lock-wayland" "-p" "mesh-input" "-p" "remote-notify" "-p" "remote-audio" "-p" "mesh-mic" "-p" "mesh-bus" ];
           cargoTestFlags = cargoBuildFlags;
+          # Nix blocks setgid chmod in the sandbox. Run both fixtures outside Nix.
+          checkFlags = [
+            "--skip=bar::broker::tests::broker_requires_protected_directory_and_recovers_stale_socket"
+            "--skip=handoff::tests::numeric_broker_checks_credentials_before_accepting_a_listener"
+          ];
           postInstall = ''
-            install -m 0755 ${./scripts/start-labwc} "$out/bin/start-labwc"
+            install -Dm0644 ${./crates/lock-wayland/fonts/LICENSE-Liberation.txt} "$out/share/licenses/lock-wayland/LICENSE-Liberation.txt"
+            install -m 0755 ${./bin/start-labwc} "$out/bin/start-labwc"
+            install -Dm0644 ${./share/remote-unlock/xdg/labwc/rc.xml} "$out/share/remote-unlock/xdg/labwc/rc.xml"
             substituteInPlace "$out/bin/start-labwc" \
               --replace-fail '#!/usr/bin/env bash' '#!${pkgs.bash}/bin/bash'
-            install -m 0755 ${./scripts/enable-host-audio.sh} "$out/bin/enable-host-audio"
-            mkdir -p "$out/share/mesh-init/greeters" "$out/share/mesh-init/audio" "$out/share/mesh/schemas/notify/1"
-            install -m 0644 ${./examples/greeters}/*.toml "$out/share/mesh-init/greeters/"
+            install -m 0755 ${./bin/enable-host-audio} "$out/bin/enable-host-audio"
+            mkdir -p "$out/share/mesh-init/greeters" "$out/share/mesh-init/desktop-apps" "$out/share/mesh-init/audio" "$out/share/mesh/schemas/notify/1"
+            install -m 0644 ${./examples/greeters/greeter-console.toml} "$out/share/mesh-init/greeters/greeter-console.toml"
+            install -m 0644 ${./examples/desktop-apps}/*.toml "$out/share/mesh-init/desktop-apps/"
             install -m 0644 ${./units/audio}/*.toml "$out/share/mesh-init/audio/"
-            install -m 0644 ${./crates/remote-notify/proto/notify.proto} "$out/share/mesh/schemas/notify/1/notify.proto"
-            install -m 0644 ${./crates/remote-notify/schema}/* "$out/share/mesh/schemas/notify/1/"
+            install -m 0644 ${./proto/form.proto} "$out/share/mesh/schemas/notify/1/form.proto"
+            install -m 0644 ${./proto/notify.proto} "$out/share/mesh/schemas/notify/1/notify.proto"
+            install -Dm0644 -t "$out/share/mesh/schemas/bar/1" ${./proto}/*.proto
           '';
         };
-      uiPackages = system: remoteUnlock:
-        let
-          uiPkgs = import nixpkgs {
-            inherit system;
-            config.allowUnfree = true;
-          };
-        in import ./ui { pkgs = uiPkgs; inherit remoteUnlock; };
+      uiFlake = (import ./ui/flake.nix).outputs {
+        self = ./ui;
+        inherit nixpkgs;
+      };
       voicePackages = system: remoteUnlock:
         let
           pkgs = import nixpkgs { inherit system; };
@@ -53,7 +62,7 @@
           lock-wayland = ru;
         }
         // (voicePackages system ru)
-        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") (uiPackages system ru));
+        // nixpkgs.lib.optionalAttrs (system == "x86_64-linux") (builtins.removeAttrs uiFlake.packages.${system} [ "default" ]));
       apps = each (system: {
         default = { type = "app"; program = "${package system}/bin/lock-wayland"; };
       });

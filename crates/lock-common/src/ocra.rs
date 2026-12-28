@@ -26,7 +26,8 @@ pub fn challenge() -> Result<u32> {
     const LIMIT: u32 = u32::MAX - (u32::MAX % CHALLENGE_SPACE);
     loop {
         let mut bytes = [0u8; 4];
-        getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("OS randomness unavailable: {e}"))?;
+        getrandom::fill(&mut bytes)
+            .map_err(|e| anyhow::anyhow!("OS randomness unavailable: {e}"))?;
         let sample = u32::from_be_bytes(bytes);
         if sample < LIMIT {
             return Ok(sample % CHALLENGE_SPACE);

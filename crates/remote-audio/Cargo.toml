@@ -5,16 +5,12 @@ edition = "2021"
 license = "Apache-2.0"
 
 [[bin]]
-name = "bt-bus"
-path = "src/bin/bt-bus.rs"
-
-[[bin]]
 name = "remote-audio"
 path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
-busd = { version = "0.8.0", default-features = false }
+mesh-bus = { path = "../mesh-bus", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 libc = "0.2"
 nanoaudio-core = "0.1.1"
@@ -24,4 +20,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros", "signal"] }
 zbus = { version = "6.6", default-features = false, features = ["tokio", "proxy", "service", "object-manager"] }
+
+[dev-dependencies]
+mesh-bus = { path = "../mesh-bus", features = ["broker"] }
+busd = { version = "0.8.0", default-features = false }
 zruntime = { version = "0.2.4", default-features = false, features = ["signal", "unix"] }

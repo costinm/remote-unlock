@@ -1,0 +1,105 @@
+syntax = "proto3";
+package remote.notify;
+
+import "fval.proto";
+import "notify.proto";
+option (fval.version) = "1";
+
+// Existing notify.sock method IDs for the local codec.
+message Empty {}
+
+message WatchOptions {
+  // Suppress popups while subscribed.
+  bool locked_display = 1;
+  // Empty matches all. A trailing '*' matches a topic prefix.
+  repeated string topics = 2;
+}
+
+message Target {
+  // Local ID. Zero means all for Dismiss.
+  uint32 id = 1;
+  // Menu key for Action.
+  string key = 2;
+}
+
+message Status {
+  uint32 unread = 1;
+  uint32 total = 2;
+  uint32 locked_displays = 3;
+  // Available interfaces.
+  bool wayland = 4;
+  bool tmux = 5;
+  bool dbus = 6;
+}
+
+message LocalDelivery {
+  Notification notification = 1 [(fval.required) = true];
+  string app = 2;
+  string topic = 3;
+  // Unverified origin label.
+  string host = 4;
+  string category = 5;
+  string click = 6;
+  // Replacement group.
+  string stack_tag = 7;
+  uint32 replaces_id = 8;
+  // Negative uses policy. Zero disables expiry.
+  int32 timeout_ms = 9;
+  // Skip retention.
+  bool transient = 10;
+  // 1 (lowest) to 5 (highest).
+  uint32 priority = 11;
+  // Alternating action keys and display labels.
+  repeated string action_pairs = 12;
+}
+
+service LocalNotifications {
+  option (fval.component) = "notify";
+  option (fval.component_id) = 1;
+
+  rpc Publish(Notification) returns (Empty) {
+    option (fval.method_id) = 1;
+    option (fval.visibility) = "private";
+    option (fval.tier) = "internal";
+    option (fval.execution) = "oneway";
+  }
+  // Watch new deliveries by topic.
+  rpc Watch(WatchOptions) returns (stream Notification) {
+    option (fval.method_id) = 2;
+    option (fval.visibility) = "private";
+    option (fval.tier) = "internal";
+  }
+  // Get counts and available interfaces.
+  rpc StatusReport(Empty) returns (Status) {
+    option (fval.method_id) = 3;
+    option (fval.visibility) = "private";
+    option (fval.tier) = "internal";
+  }
+  // Deliver locally and return the assigned ID.
+  rpc Deliver(LocalDelivery) returns (Target) {
+    option (fval.method_id) = 4;
+    option (fval.visibility) = "private";
+    option (fval.tier) = "internal";
+  }
+  // Dismiss active notifications.
+  rpc Dismiss(Target) returns (Empty) {
+    option (fval.method_id) = 5;
+    option (fval.visibility) = "private";
+    option (fval.tier) = "internal";
+    option (fval.execution) = "oneway";
+  }
+  // Return a menu selection to its publisher.
+  rpc Action(Target) returns (Empty) {
+    option (fval.method_id) = 6;
+    option (fval.visibility) = "private";
+    option (fval.tier) = "internal";
+    option (fval.execution) = "oneway";
+  }
+  // Refresh counts and views.
+  rpc Refresh(Empty) returns (Empty) {
+    option (fval.method_id) = 7;
+    option (fval.visibility) = "private";
+    option (fval.tier) = "internal";
+    option (fval.execution) = "oneway";
+  }
+}

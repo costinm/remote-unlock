@@ -132,9 +132,7 @@ impl StatusServer {
             let Ok((stream, _)) = self.listener.accept() else {
                 break;
             };
-            if ipc::peer_uid(&stream).ok() != Some(self.uid)
-                || self.clients.len() >= MAX_CLIENTS
-            {
+            if ipc::peer_uid(&stream).ok() != Some(self.uid) || self.clients.len() >= MAX_CLIENTS {
                 continue;
             }
             if stream.set_nonblocking(true).is_ok() {
@@ -277,7 +275,10 @@ mod tests {
             "toolongstatusvalue1234",
             "a\nb",
         ] {
-            assert!(validate_token(bad).is_err(), "accepted unsafe token: {bad:?}");
+            assert!(
+                validate_token(bad).is_err(),
+                "accepted unsafe token: {bad:?}"
+            );
         }
     }
 }

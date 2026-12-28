@@ -84,9 +84,7 @@ impl WakeGate {
         if self.is_listening() {
             return false;
         }
-        let mut samples = Vec::with_capacity(
-            (self.preroll.len() + 50) * FRAME_SAMPLES,
-        );
+        let mut samples = Vec::with_capacity((self.preroll.len() + 50) * FRAME_SAMPLES);
         for frame in self.preroll.drain(..) {
             samples.extend_from_slice(&frame);
         }
@@ -268,10 +266,8 @@ fn run_wake_client(
                     Ok(None) => break,
                     Err(err) => {
                         if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-                            if matches!(
-                                io_err.kind(),
-                                ErrorKind::WouldBlock | ErrorKind::TimedOut
-                            ) {
+                            if matches!(io_err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
+                            {
                                 continue;
                             }
                         }

@@ -1,15 +1,31 @@
 //! Shared Linux runtime and IPC used by the lockers and authorized unlock callers.
 //! This is not a login authenticator or a remote transport.
+/// Optional diagnostics must not panic when the session's log pipe closes.
+#[macro_export]
+macro_rules! log_error {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 pub mod auth;
+pub mod bar;
 pub mod display;
+pub mod fval_rpc;
 pub mod ipc;
+pub mod json;
+pub mod launcher;
 pub mod local;
 pub mod mic_status;
+pub mod notify;
 pub mod ocra;
 pub mod runtime;
 pub mod status;
 pub mod term;
 pub mod vt;
+pub mod window;
+pub mod worker;
 
 /// Request unlock of the current console or Wayland lock through the shared same-UID endpoint.
 ///
@@ -29,6 +45,16 @@ pub fn request_console_unlock() -> anyhow::Result<()> {
     request_unlock()
 }
 
+/// Request a lock from the current session controller or a ready login gate.
+/// Success acknowledges acceptance; it does not wait for the screen to lock.
+pub fn request_lock() -> anyhow::Result<()> {
+    request_as(
+        unsafe { libc::getuid() },
+        unsafe { libc::geteuid() },
+        local::lock,
+    )
+}
+
 fn request_as(
     uid: u32,
     effective_uid: u32,
@@ -36,7 +62,7 @@ fn request_as(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         uid != 0 && uid == effective_uid,
-        "unlock caller must be an unprivileged user with matching real and effective UIDs"
+        "lock and unlock callers must be unprivileged users with matching real and effective UIDs"
     );
     request()
 }

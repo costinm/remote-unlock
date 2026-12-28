@@ -1,0 +1,36 @@
+syntax = "proto3";
+package remote.display;
+
+import "fval.proto";
+option (fval.version) = "1";
+
+// Power and access state for the display.
+enum DisplayState {
+  // Input and output locked. Requires PIN or remote unlock.
+  FULL_LOCK = 0;
+  // Remote content can use the lock screen. Local applications remain blocked.
+  ACTIVE_LOCK = 1;
+  // Powered down and locked. A key wakes to FULL_LOCK.
+  OFF = 2;
+  // Unlocked and accepting input.
+  ACTIVE = 3;
+}
+
+message DisplaySnapshot {
+  DisplayState state = 1;
+  // Changes on idle and resume, independently of power and lock state.
+  bool idle = 2;
+}
+
+// Replace remote content in ACTIVE_LOCK. Empty text clears it.
+message DisplayContent {
+  string text = 1;
+}
+
+// Inactivity thresholds in seconds. Zero selects the provider default.
+message DisplaySettings {
+  // Idle time before an active display locks.
+  uint32 lock_after_seconds = 1;
+  // Idle time before a locked display powers down.
+  uint32 sleep_after_seconds = 2;
+}

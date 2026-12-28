@@ -9,10 +9,7 @@ use pty::Pty;
 use router::{Action, FocusRouter};
 use std::{
     io::{self, Write},
-    os::{
-        fd::AsRawFd,
-        unix::net::UnixStream,
-    },
+    os::{fd::AsRawFd, unix::net::UnixStream},
     path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -309,7 +306,10 @@ impl Tmux {
                 .args(["new-session", "-d", "-s", session])
                 .status()
                 .context("create master tmux session")?;
-            ensure!(status.success(), "tmux failed to create session '{session}'");
+            ensure!(
+                status.success(),
+                "tmux failed to create session '{session}'"
+            );
         }
         // Enable independent window sizing across grouped displays.
         let _ = self

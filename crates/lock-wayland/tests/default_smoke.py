@@ -57,7 +57,7 @@ def main():
 
             def client():
                 proc = subprocess.Popen(
-                    [binary, "lock"], env=env, stdout=subprocess.PIPE,
+                    [Path(binary).parent / "examples/wayland-standalone", "lock"], env=env, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, text=True, bufsize=1,
                 )
                 clients.append(proc)
@@ -78,23 +78,21 @@ def main():
                 private = runtime / "seat-local"
                 endpoint = private / "lock.sock"
                 assert subprocess.run(
-                    [binary, "unlock"], env=env, capture_output=True, timeout=5,
+                    [Path(binary).with_name("barctl"), "unlock"], env=env, capture_output=True, timeout=5,
                 ).returncode != 0
                 assert not private.exists(), "unlock created a missing directory"
                 assert not endpoint.exists(), "unlock created a missing endpoint"
                 credential = root / "config/remote-unlock/pin.hash"
                 assert not credential.exists()
-                # Stale pathname is not readiness and must never be removed.
+                # A stale pathname is not readiness. Only a new locker may reclaim it.
                 private.mkdir(mode=0o700)
                 stale = socket.socket(socket.AF_UNIX)
                 stale.bind(str(endpoint))
                 stale.close()
-                refused = client()
-                stdout, _ = refused.communicate(timeout=5)
-                assert refused.returncode != 0 and "LOCKED" not in stdout
+                assert subprocess.run(
+                    [Path(binary).with_name("barctl"), "unlock"], env=env, capture_output=True, timeout=5,
+                ).returncode != 0
                 assert endpoint.is_socket()
-                endpoint.unlink()  # Only our own deliberately stale fixture.
-                private.rmdir()
                 locker = client()
                 print(wait_line(locker, "Unlock:").strip(), flush=True)
                 print(wait_line(locker, "LOCKED outputs=2").strip(), flush=True)
@@ -108,7 +106,7 @@ def main():
                     print(f"EXTERNAL_UNLOCK_TEST_PID={os.getpid()}", flush=True)
                 else:
                     subprocess.run(
-                        [binary, "unlock"],
+                        [Path(binary).with_name("barctl"), "unlock"],
                         env=dict(env, XDG_RUNTIME_DIR="/missing-unlock-runtime"),
                         check=True,
                         capture_output=True, timeout=5,
@@ -120,10 +118,10 @@ def main():
                 assert private.stat().st_mode & 0o7777 == 0o700
                 assert not credential.exists()
                 assert subprocess.run(
-                    [binary, "unlock"], env=env, capture_output=True, timeout=5,
+                    [Path(binary).with_name("barctl"), "unlock"], env=env, capture_output=True, timeout=5,
                 ).returncode != 0
                 assert compositor.poll() is None
-                print("PASS: canonical socket, no enrollment, stale socket refusal, two-output confirmed lock, "
+                print("PASS: canonical socket, no enrollment, stale socket recovery, two-output confirmed lock, "
                       "duplicate refusal, same-UID unlock, endpoint cleanup", flush=True)
             finally:
                 for proc in clients:

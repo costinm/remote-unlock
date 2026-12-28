@@ -65,7 +65,9 @@ impl PinHash {
             "PIN/passphrase must be nonempty and at most 1024 bytes"
         );
         ensure!(
-            (MIN_LOG_N..=MAX_LOG_N).contains(&log_n) && (1..=MAX_R).contains(&r) && (1..=MAX_P).contains(&p),
+            (MIN_LOG_N..=MAX_LOG_N).contains(&log_n)
+                && (1..=MAX_R).contains(&r)
+                && (1..=MAX_P).contains(&p),
             "unsupported scrypt parameters"
         );
         let mut salt = vec![0u8; SALT_LEN];
@@ -136,9 +138,12 @@ impl PinHash {
                 && (1..=MAX_P).contains(&p),
             "malformed PIN hash: unsupported scrypt cost"
         );
-        scrypt::Params::new(log_n, r, p, DK_LEN).map_err(|_| anyhow::anyhow!("malformed PIN hash"))?;
-        let salt = Base64Unpadded::decode_vec(parts[3]).map_err(|_| anyhow::anyhow!("malformed PIN hash"))?;
-        let dk_vec = Base64Unpadded::decode_vec(parts[4]).map_err(|_| anyhow::anyhow!("malformed PIN hash"))?;
+        scrypt::Params::new(log_n, r, p, DK_LEN)
+            .map_err(|_| anyhow::anyhow!("malformed PIN hash"))?;
+        let salt = Base64Unpadded::decode_vec(parts[3])
+            .map_err(|_| anyhow::anyhow!("malformed PIN hash"))?;
+        let dk_vec = Base64Unpadded::decode_vec(parts[4])
+            .map_err(|_| anyhow::anyhow!("malformed PIN hash"))?;
         ensure!(
             (SALT_LEN..=64).contains(&salt.len()) && dk_vec.len() == DK_LEN,
             "malformed PIN hash"
@@ -368,8 +373,8 @@ impl Throttle {
             Some((failures, unlock_after_ms)) => {
                 throttle.failures = failures;
                 let now_ms = unix_ms();
-                let wait = Duration::from_millis(unlock_after_ms.saturating_sub(now_ms))
-                    .min(MAX_BACKOFF);
+                let wait =
+                    Duration::from_millis(unlock_after_ms.saturating_sub(now_ms)).min(MAX_BACKOFF);
                 throttle.retry_at = now + wait;
             }
             None => {

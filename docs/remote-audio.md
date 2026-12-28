@@ -33,7 +33,7 @@ Do not expose `/run/dbus/system_bus_socket` (`0666`) or rely on D-Bus XML `<poli
 2. **Scoped environment:** Set `DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/mesh/bt-bus.sock` only for `bluetooth`, `remote-audio`, and any trusted BLE bridge.
 3. **Desktop coexistence on `host6`:** `wireplumber` is PipeWire's session/policy manager inside `host6`'s unlocked `labwc` desktop session; by default it watches the system bus for `org.bluez` and claims A2DP endpoints itself. Keeping `bluetoothd` on private `bt-bus` stops desktop `wireplumber` from stealing headset audio or interfering with `remote-audio`.
 4. **Namespace rule for `bluetoothd`:** Linux `AF_BLUETOOTH` checks `CAP_NET_ADMIN` against the initial namespace (`ns_capable`). Run `bluetoothd` in the host network/user namespace (never set `PrivateNetwork = true` or run inside a rootless user namespace).
-5. **Notification isolation:** Never place `org.freedesktop.Notifications` on `bt-bus`. Desktop apps send notifications and must not reach `org.bluez`. Run notifications later on a separate UI bus or a dedicated single-interface `zbus` listener bridged to locked-screen overlays.
+5. **Notification isolation:** `mesh-bus` builds `bt-bus` for headless Bluetooth and provides separate `zbus` adapters for desktop and private per-UID notifications. Never register `org.freedesktop.Notifications` on `bt-bus`.
 
 ### Packaged `mesh-init` units
 
@@ -103,11 +103,11 @@ DBUS_SYSTEM_BUS_ADDRESS = "unix:path=/run/mesh/bt-bus.sock"
 STATE_DIRECTORY = "/home/bluetooth"
 ```
 
-Owner install steps on the target (symlink the packaged units with `ln -sfn` so future `nix-initos push` updates take effect on `reload`; omit pre-creating `/home/bluetooth` so `mesh-init` allocates an unprivileged `bluetooth` UID in `uidmap` instead of running as root; copying or symlinking into `/home/system/etc/mesh-init` requires owner privileges because `bluetooth` uses `CAP_NET_ADMIN`):
+Owner install steps on the target (symlink the packaged units with `ln -sfn` so future `nix-initos push` updates take effect on `reload`; omit pre-creating `/home/bluetooth` so `mesh-init` allocates an unprivileged `bluetooth` UID in `uidmap` instead of running as root; copying or symlinking into `/home/admin/etc/mesh-init` requires owner privileges because `bluetooth` uses `CAP_NET_ADMIN`):
 
 ```sh
 ssh host6 '
-  ln -sfn /opt/remote-unlock/share/mesh-init/audio/*.toml /home/system/etc/mesh-init/
+  ln -sfn /opt/remote-unlock/share/mesh-init/audio/*.toml /home/admin/etc/mesh-init/
   mesh mesh-init mesh-init reload
 '
 ```
@@ -237,7 +237,7 @@ Lockers (`lock-wayland`, `lock-console`, `lock-greeter`) render mic state inside
 
 - **ESP32 (`esp-xip-modules`):** Managed outside this repo's flakes in `/ws/esp-xip-modules`. Either expose raw I2S/SPI/I2C hardware as encrypted QUIC streams / USB-over-IP directly to the Linux host (which feeds `mesh-mic send` / `remote-audio`), or add a lightweight protocol module (bare UDP RTP + JSON `FocusNotice`, or Wyoming TCP).
 - **Wyoming (`--wyoming-bind` in `mesh-mic`):** JSONL header + binary `audio-chunk` over TCP (`ping`/`describe`/`audio-start`/`audio-chunk`/`audio-stop`). Very easy to ingest in ~150 lines of Rust and works out of the box with Pi `wyoming-satellite` nodes (note stock `wyoming-satellite` expects wake-word bursts unless configured for continuous streaming).
-- **Hotword + STT (`#voice-hub` flake output):** `mesh-mic hub` streams the selected `16 kHz` stream to `wyoming-openwakeword` (`--wake-wyoming`), captures pre-roll + speech until silence hangover, and dispatches the utterance to either local STT (`whisper-cpp` `whisper-server`/`whisper-cli` via `mesh-stt`, or `--asr-wyoming` for `wyoming-faster-whisper`) or cloud STT (`mesh-stt openai|groq|gemini`).
+- **Hotword + STT (`#voice-hub` flake output):** `mesh-mic hub` streams the selected `16 kHz` input to `wyoming-openwakeword` (`--wake-wyoming`) and sends each utterance to a Wyoming ASR server (`--asr-wyoming`) or a custom command (`--stt-cmd`).
 - **Music Assistant:** Kept in a separate standalone flake at [nix/music-assistant/flake.nix](../nix/music-assistant/flake.nix) (`~2.5 GiB` unpacked) so the core `remote-unlock` and voice flakes stay small.
 
 ## `/ws/dmesh` (`lmesh-ble-hci`) coexistence
@@ -255,7 +255,7 @@ Observed baseline on `host6`:
 
 - **Kernel / hardware:** Linux 7.3.8 (`x86_64`), Intel AX201 Bluetooth (`8087:0026`) live at `/sys/class/bluetooth/hci0` (`btusb`, `btintel`, `bluetooth` loaded).
 - **Preinstalled tools:** BlueZ `5.87` (`/opt/ui/bin/bluetoothd`), `dbus-daemon` `1.16.2` (`/opt/ui/bin/dbus-daemon`).
-- **Audio device nodes:** `/dev/snd` currently contains only `timer` (`snd-soc-skl_hda_dsp.ko` is absent so `sof-hda-generic` binds without PCM nodes). For Phase 3 local ALSA, run `/opt/remote-unlock/bin/enable-host-audio` (from `scripts/enable-host-audio.sh`) as root to reload with `snd_intel_dspcfg dsp_driver=1` (legacy HDA speakers/headphones/HDMI; onboard DMICs still need `CONFIG_SND_SOC_INTEL_SKL_HDA_DSP_GENERIC_MACH`).
+- **Audio device nodes:** `/dev/snd` currently contains only `timer` (`snd-soc-skl_hda_dsp.ko` is absent so `sof-hda-generic` binds without PCM nodes). For Phase 3 local ALSA, run `/opt/remote-unlock/bin/enable-host-audio` (from `bin/enable-host-audio`) as root to reload with `snd_intel_dspcfg dsp_driver=1` (legacy HDA speakers/headphones/HDMI; onboard DMICs still need `CONFIG_SND_SOC_INTEL_SKL_HDA_DSP_GENERIC_MACH`).
 - **Persistence:** `initos` (`src/boot.rs`) bind-mounts `/z/c/home/bluetooth` onto `/var/lib/bluetooth` at pivot when `/z/c/home/bluetooth` exists, and `bluetooth.toml` also sets `STATE_DIRECTORY = "/home/bluetooth"` for BlueZ `5.87` so headset link keys persist under `/home/bluetooth` across reboots and read-only rootfs updates.
 
 Build static-musl binaries locally and deploy via the InitOS workflow ([desktop operations](desktop-operations.md)):

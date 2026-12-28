@@ -132,8 +132,8 @@ fn run_remote_via_ssh(host: &str, socket_path: &Path, rest: &[String]) -> Result
 fn run_serve(default_control_socket: &Path, args: &[String]) -> Result<()> {
     let mut control_socket = default_control_socket.to_path_buf();
     let mut rtp_bind = DEFAULT_RTP_BIND.to_string();
-    let mut dbus_addr = std::env::var("DBUS_SYSTEM_BUS_ADDRESS")
-        .unwrap_or_else(|_| DEFAULT_DBUS_ADDR.to_string());
+    let mut dbus_addr =
+        std::env::var("DBUS_SYSTEM_BUS_ADDRESS").unwrap_or_else(|_| DEFAULT_DBUS_ADDR.to_string());
     let mut adapter: Option<String> = None;
     let mut jitter_ms: u32 = 60;
 
@@ -203,11 +203,17 @@ fn run_serve(default_control_socket: &Path, args: &[String]) -> Result<()> {
 
     rt.block_on(async move {
         let listener = UnixListener::from_std(std_listener)?;
-        let bluez = Arc::new(BluezManager::connect(&dbus_addr, adapter.as_deref(), Arc::clone(&pump)).await?);
+        let bluez = Arc::new(
+            BluezManager::connect(&dbus_addr, adapter.as_deref(), Arc::clone(&pump)).await?,
+        );
         notify_ready();
         eprintln!(
             "remote-audio: ready (adapter={} rtp={})",
-            bluez.adapter_status().await.map(|a| a.path).unwrap_or_default(),
+            bluez
+                .adapter_status()
+                .await
+                .map(|a| a.path)
+                .unwrap_or_default(),
             rtp_bind
         );
 
@@ -366,7 +372,10 @@ fn discover_and_pick_audio(socket: &Path, timeout_secs: u64) -> Result<String> {
 }
 
 fn cmd_confirm(socket: &Path, args: &[String]) -> Result<()> {
-    let addr = args.first().context("usage: remote-audio confirm <addr> yes|no")?.clone();
+    let addr = args
+        .first()
+        .context("usage: remote-audio confirm <addr> yes|no")?
+        .clone();
     let accept = match args.get(1).map(String::as_str) {
         Some("yes" | "y" | "true") => true,
         Some("no" | "n" | "false") => false,
@@ -378,7 +387,10 @@ fn cmd_confirm(socket: &Path, args: &[String]) -> Result<()> {
 }
 
 fn cmd_connect(socket: &Path, args: &[String]) -> Result<()> {
-    let addr = args.first().context("usage: remote-audio connect <addr>")?.clone();
+    let addr = args
+        .first()
+        .context("usage: remote-audio connect <addr>")?
+        .clone();
     let dev = call_socket(socket, &ControlRequest::Connect { addr })?;
     println!("{}", format_device_line(&dev));
     Ok(())
@@ -392,7 +404,10 @@ fn cmd_disconnect(socket: &Path, args: &[String]) -> Result<()> {
 }
 
 fn cmd_trust(socket: &Path, args: &[String]) -> Result<()> {
-    let addr = args.first().context("usage: remote-audio trust <addr> [true|false]")?.clone();
+    let addr = args
+        .first()
+        .context("usage: remote-audio trust <addr> [true|false]")?
+        .clone();
     let trusted = match args.get(1).map(String::as_str) {
         None | Some("true" | "on" | "yes") => true,
         Some("false" | "off" | "no") => false,
@@ -404,7 +419,10 @@ fn cmd_trust(socket: &Path, args: &[String]) -> Result<()> {
 }
 
 fn cmd_remove(socket: &Path, args: &[String]) -> Result<()> {
-    let addr = args.first().context("usage: remote-audio remove <addr>")?.clone();
+    let addr = args
+        .first()
+        .context("usage: remote-audio remove <addr>")?
+        .clone();
     let val = call_socket(socket, &ControlRequest::Remove { addr })?;
     println!("{}", serde_json::to_string_pretty(&val)?);
     Ok(())

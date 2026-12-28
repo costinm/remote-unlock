@@ -51,8 +51,7 @@ impl Pty {
             )
         };
         if slave_fd < 0 {
-            return Err(io::Error::last_os_error())
-                .with_context(|| format!("open /dev/pts/{num}"));
+            return Err(io::Error::last_os_error()).with_context(|| format!("open /dev/pts/{num}"));
         }
         let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
         set_winsize(master.as_raw_fd(), rows, cols);
@@ -110,13 +109,8 @@ impl Pty {
 
     pub fn write_all(&self, mut data: &[u8]) -> io::Result<()> {
         while !data.is_empty() {
-            let n = unsafe {
-                libc::write(
-                    self.master.as_raw_fd(),
-                    data.as_ptr().cast(),
-                    data.len(),
-                )
-            };
+            let n =
+                unsafe { libc::write(self.master.as_raw_fd(), data.as_ptr().cast(), data.len()) };
             if n < 0 {
                 let err = io::Error::last_os_error();
                 if err.kind() == io::ErrorKind::Interrupted {

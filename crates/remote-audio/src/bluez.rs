@@ -10,7 +10,10 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use zbus::fdo::{ManagedObjects, ObjectManagerProxy};
 use zbus::names::{BusName, InterfaceName};
-use zbus::{interface, proxy, Connection, DBusError, ObjectPath, OwnedFd, OwnedObjectPath, OwnedVariant, Variant};
+use zbus::{
+    interface, proxy, Connection, DBusError, ObjectPath, OwnedFd, OwnedObjectPath, OwnedVariant,
+    Variant,
+};
 
 pub const A2DP_SOURCE_UUID: &str = "0000110a-0000-1000-8000-00805f9b34fb";
 pub const A2DP_SINK_UUID: &str = "0000110b-0000-1000-8000-00805f9b34fb";
@@ -103,7 +106,10 @@ struct PairingAgent {
 }
 
 impl PairingAgent {
-    fn check_active_target(&self, device: &ObjectPath<'_>) -> std::result::Result<(bool, String), BluezAgentError> {
+    fn check_active_target(
+        &self,
+        device: &ObjectPath<'_>,
+    ) -> std::result::Result<(bool, String), BluezAgentError> {
         let dev_addr = addr_from_device_path(device.as_str());
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = guard.as_ref() else {
@@ -148,7 +154,10 @@ impl PairingAgent {
     }
 
     async fn display_passkey(&self, device: ObjectPath<'_>, passkey: u32, _entered: u16) {
-        eprintln!("remote-audio: passkey for {}: {passkey:06}", device.as_str());
+        eprintln!(
+            "remote-audio: passkey for {}: {passkey:06}",
+            device.as_str()
+        );
     }
 
     async fn request_confirmation(
@@ -165,9 +174,7 @@ impl PairingAgent {
                 ));
             };
             if !dev_addr.is_empty() && !dev_addr.eq_ignore_ascii_case(&active.target_addr) {
-                return Err(BluezAgentError::Rejected(
-                    "pairing device mismatch".into(),
-                ));
+                return Err(BluezAgentError::Rejected("pairing device mismatch".into()));
             }
             if active.auto_confirm {
                 eprintln!(
@@ -225,10 +232,7 @@ struct A2dpSourceEndpoint {
 
 #[interface(name = "org.bluez.MediaEndpoint1")]
 impl A2dpSourceEndpoint {
-    async fn select_configuration(
-        &self,
-        capabilities: Vec<u8>,
-    ) -> zbus::fdo::Result<Vec<u8>> {
+    async fn select_configuration(&self, capabilities: Vec<u8>) -> zbus::fdo::Result<Vec<u8>> {
         select_sbc_config(&capabilities)
             .map(|cfg| cfg.to_vec())
             .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))
@@ -242,8 +246,8 @@ impl A2dpSourceEndpoint {
         let cfg = prop_bytes(&properties, "Configuration").ok_or_else(|| {
             zbus::fdo::Error::InvalidArgs("missing SBC Configuration property".into())
         })?;
-        let params = parse_sbc_config(&cfg)
-            .map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
+        let params =
+            parse_sbc_config(&cfg).map_err(|e| zbus::fdo::Error::InvalidArgs(e.to_string()))?;
 
         let transport_path = OwnedObjectPath::from(transport);
         let conn = self.conn.clone();
@@ -254,8 +258,13 @@ impl A2dpSourceEndpoint {
         // Spawn Acquire() asynchronously so bluetoothd finishes SetConfiguration state transition first.
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            if let Err(err) = acquire_transport(&conn, &pump, &state, &transport_path, params, initial_vol).await {
-                eprintln!("remote-audio: MediaTransport1.Acquire({}) failed: {err:#}", transport_path.as_str());
+            if let Err(err) =
+                acquire_transport(&conn, &pump, &state, &transport_path, params, initial_vol).await
+            {
+                eprintln!(
+                    "remote-audio: MediaTransport1.Acquire({}) failed: {err:#}",
+                    transport_path.as_str()
+                );
             }
         });
         Ok(())
@@ -331,7 +340,11 @@ async fn acquire_transport(
     Err(last_err.expect("attempt error")).context("Acquire A2DP transport FD")
 }
 
-#[proxy(interface = "org.bluez.AgentManager1", default_service = "org.bluez", default_path = "/org/bluez")]
+#[proxy(
+    interface = "org.bluez.AgentManager1",
+    default_service = "org.bluez",
+    default_path = "/org/bluez"
+)]
 trait AgentManager {
     fn register_agent(&self, agent: ObjectPath<'_>, capability: &str) -> zbus::Result<()>;
     fn request_default_agent(&self, agent: ObjectPath<'_>) -> zbus::Result<()>;
@@ -339,7 +352,11 @@ trait AgentManager {
 
 #[proxy(interface = "org.bluez.Media1", default_service = "org.bluez")]
 trait BluezMedia {
-    fn register_endpoint(&self, endpoint: ObjectPath<'_>, properties: HashMap<&str, Variant<'_>>) -> zbus::Result<()>;
+    fn register_endpoint(
+        &self,
+        endpoint: ObjectPath<'_>,
+        properties: HashMap<&str, Variant<'_>>,
+    ) -> zbus::Result<()>;
 }
 
 #[proxy(interface = "org.bluez.Adapter1", default_service = "org.bluez")]
@@ -479,8 +496,13 @@ impl BluezManager {
     }
 
     pub async fn set_powered(&self, powered: bool) -> Result<()> {
-        self.set_property(self.adapter_path.as_str(), "org.bluez.Adapter1", "Powered", Variant::from(powered))
-            .await
+        self.set_property(
+            self.adapter_path.as_str(),
+            "org.bluez.Adapter1",
+            "Powered",
+            Variant::from(powered),
+        )
+        .await
     }
 
     pub async fn set_discovery(&self, enable: bool) -> Result<()> {
@@ -616,7 +638,10 @@ impl BluezManager {
             );
         }
         let Some(tx) = active.confirm_tx.take() else {
-            bail!("pairing for {} has not requested confirmation yet", active.target_addr);
+            bail!(
+                "pairing for {} has not requested confirmation yet",
+                active.target_addr
+            );
         };
         active.pending_passkey = None;
         let _ = tx.send(accept);
@@ -656,7 +681,10 @@ impl BluezManager {
                 .collect(),
         };
         for path in target {
-            let dev = BluezDeviceProxy::builder(&self.conn).path(&path).build().await?;
+            let dev = BluezDeviceProxy::builder(&self.conn)
+                .path(&path)
+                .build()
+                .await?;
             dev.disconnect().await?;
         }
         Ok(())
@@ -664,8 +692,13 @@ impl BluezManager {
 
     pub async fn set_trusted(&self, addr: &str, trusted: bool) -> Result<()> {
         let dev_path = self.resolve_device_path(addr).await?;
-        self.set_property(dev_path.as_str(), "org.bluez.Device1", "Trusted", Variant::from(trusted))
-            .await
+        self.set_property(
+            dev_path.as_str(),
+            "org.bluez.Device1",
+            "Trusted",
+            Variant::from(trusted),
+        )
+        .await
     }
 
     pub async fn remove_device(&self, addr: &str) -> Result<()> {
@@ -691,7 +724,12 @@ impl BluezManager {
 
         if let Some(path) = transport_path {
             if self
-                .set_property(&path, "org.bluez.MediaTransport1", "Volume", Variant::from(level))
+                .set_property(
+                    &path,
+                    "org.bluez.MediaTransport1",
+                    "Volume",
+                    Variant::from(level),
+                )
                 .await
                 .is_ok()
             {
@@ -788,7 +826,10 @@ async fn discover_adapter(conn: &Connection, preferred: Option<&str>) -> Result<
 
 fn normalize_addr(addr: &str) -> Result<String> {
     let parts: Vec<&str> = addr.split(':').collect();
-    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2 || u8::from_str_radix(p, 16).is_err())
+    if parts.len() != 6
+        || parts
+            .iter()
+            .any(|p| p.len() != 2 || u8::from_str_radix(p, 16).is_err())
     {
         bail!("invalid Bluetooth address {addr:?}");
     }

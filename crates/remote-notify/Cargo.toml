@@ -7,8 +7,6 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1"
-font8x8 = "0.3"
 libc = "0.2"
 lock-common = { path = "../lock-common" }
-smithay-client-toolkit = { version = "0.20", default-features = false, features = ["calloop"] }
-wayland-client = "0.31"
+mesh-bus = { path = "../mesh-bus", default-features = false, features = ["notifications"] }
