@@ -1,9 +1,9 @@
 syntax = "proto3";
 package remote.notify;
 
-import "fval.proto";
+import "buf/validate/validate.proto";
+import "google/api/field_behavior.proto";
 import "form.proto";
-option (fval.version) = "1";
 
 // Requested attention level, subject to recipient preferences.
 enum Importance {
@@ -27,7 +27,7 @@ message Progress {
 // A plain-text message with optional progress and interaction.
 message Notification {
   // Short, nonblank summary.
-  string title = 1 [(fval.required) = true];
+  string title = 1 [(google.api.field_behavior) = REQUIRED];
   // Optional plain text.
   string text = 2;
   // Requested attention level.
@@ -35,9 +35,9 @@ message Notification {
   // Tags for grouping and filtering.
   repeated string labels = 4;
   // Symbolic name or glyph. Never resolve as a path or URL.
-  string icon = 5 [(fval.max) = "80 B"];
+  string icon = 5 [(buf.validate.field).string.max_bytes = 80];
   // Immediate actions returning a key. Mutually exclusive with form.
-  repeated MenuItem menu = 6 [(fval.max) = "32 items"];
+  repeated MenuItem menu = 6 [(buf.validate.field).repeated.max_items = 32];
   // Collect typed answers or request an independently routed reply.
   Form form = 7;
   Progress progress = 8;
@@ -47,6 +47,6 @@ message Notification {
 
 // Return an enabled menu key to the publisher of Notification.id.
 message MenuAction {
-  string id = 1 [(fval.required) = true];
-  string key = 2 [(fval.required) = true];
+  string id = 1 [(google.api.field_behavior) = REQUIRED];
+  string key = 2 [(google.api.field_behavior) = REQUIRED];
 }

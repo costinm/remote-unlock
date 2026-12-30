@@ -3,6 +3,31 @@ let
   chrome = import ./browser.nix { inherit pkgs; };
   waySecure = pkgs.way-secure or (pkgs.callPackage ./way-secure.nix { });
 
+  gpuiPortal = pkgs.stdenv.mkDerivation rec {
+    pname = "xdg-desktop-portal-gpui";
+    version = "0.8.0";
+    src = pkgs.fetchurl {
+      url = "https://github.com/M0Rf30/${pname}/releases/download/${version}/${pname}-${version}-x86_64-unknown-linux-gnu.tar.gz";
+      hash = "sha256-XoiDKP24diNGUVKGbpmbtkqs8eiUtpolRPkAPgfu59g=";
+    };
+    nativeBuildInputs = [ pkgs.autoPatchelfHook pkgs.makeWrapper ];
+    buildInputs = [ pkgs.pipewire pkgs.libxkbcommon pkgs.stdenv.cc.cc.lib ];
+    installPhase = ''
+      install -Dm755 ${pname} "$out/bin/${pname}"
+      wrapProgram "$out/bin/${pname}" \
+        --prefix LD_LIBRARY_PATH : ${pkgs.lib.makeLibraryPath [ pkgs.wayland pkgs.vulkan-loader pkgs.libGL pkgs.fontconfig ]} \
+        --set-default WAYLAND_DISPLAY wayland-0 \
+        --prefix XDG_DATA_DIRS : ${pkgs.mesa}/share \
+        --set-default FONTCONFIG_FILE ${fontsConf} \
+        --set-default FONTCONFIG_PATH ${pkgs.fontconfig.out}/etc/fonts
+      install -Dm644 data/gpui.portal "$out/share/xdg-desktop-portal/portals/gpui.portal"
+      install -Dm644 data/org.freedesktop.impl.portal.desktop.gpui.service "$out/share/dbus-1/services/org.freedesktop.impl.portal.desktop.gpui.service"
+      substituteInPlace "$out/share/dbus-1/services/org.freedesktop.impl.portal.desktop.gpui.service" \
+        --replace-fail "/usr/lib/${pname}" "$out/bin/${pname}"
+      install -Dm644 -t "$out/share/licenses/${pname}" LICENSE-*
+    '';
+  };
+
   fontDefaults = pkgs.writeText "hostui-font-defaults.conf" ''
     <?xml version="1.0"?>
     <!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
@@ -74,6 +99,7 @@ let
       chrome
       hostBluezUnit
       waySecure
+      gpuiPortal
     ] ++ (with pkgs; [
       mesa # run/opengl-driver
 
@@ -119,6 +145,15 @@ let
       font-awesome
     ]);
     postBuild = ''
+      # XDG_DESKTOP_PORTAL_DIR also selects the configuration directory.
+      cat > "$out/share/xdg-desktop-portal/portals/wlroots-portals.conf" <<'EOF'
+      [preferred]
+      default=none
+      org.freedesktop.impl.portal.FileChooser=gpui
+      org.freedesktop.impl.portal.Settings=gpui
+      org.freedesktop.impl.portal.ScreenCast=wlr
+      org.freedesktop.impl.portal.Screenshot=wlr
+      EOF
       # Use the bundle's card profiles on roots without ALSA UCM data.
       wrapProgram "$out/bin/wireplumber" \
         --set-default ALSA_CONFIG_UCM2 ${pkgs.alsa-ucm-conf}/share/alsa/ucm2

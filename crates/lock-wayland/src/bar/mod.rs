@@ -177,11 +177,14 @@ pub unsafe fn run() -> Result<()> {
     )
     .map_err(|err| lock_common::log_error!("lock-wayland: notification service: {err:#}"))
     .ok();
+    let capture = mesh_bus::portal::Capture::default();
+    capture.update(session.is_locked());
     if let Some(broker) = mesh_bus::Broker::for_desktop().unwrap_or_else(|err| {
         lock_common::log_error!("lock-wayland: private buses unavailable: {err:#}");
         None
     }) {
         let events = tx.clone();
+        let capture = capture.clone();
         let messages = notifications
             .as_ref()
             .map(|service| service.private_sender());
@@ -189,7 +192,21 @@ pub unsafe fn run() -> Result<()> {
             .name("mesh-bus".into())
             .spawn(move || {
                 if let Err(err) = broker.run_with(async |uid, bus| {
-                    private_bus::install(uid, bus, events.clone(), messages.clone()).await
+                    let services =
+                        private_bus::install(uid, bus, events.clone(), messages.clone()).await?;
+                    let portal = mesh_bus::portal::install(
+                        uid,
+                        bus,
+                        desktop::activation::start_chooser,
+                        desktop::activation::start_documents,
+                        capture.clone(),
+                    )
+                    .await
+                    .map_err(|_| {
+                        lock_common::log_error!("mesh-bus: portal unavailable for UID {uid}")
+                    })
+                    .ok();
+                    Ok((services, portal))
                 }) {
                     lock_common::log_error!("lock-wayland: mesh-bus stopped: {err:#}");
                 }
@@ -208,6 +225,10 @@ pub unsafe fn run() -> Result<()> {
     event_loop
         .handle()
         .insert_source(results, |event, _, app| match event {
+            channel::Event::Msg(actions::Event::Profile(id, name)) => {
+                let choice = if name == id { "private" } else { &name };
+                let _ = app.config.launch.set_default(&id, choice);
+            }
             channel::Event::Msg(actions::Event::Child(child)) => app.children.push(child),
             channel::Event::Msg(actions::Event::Apps(id, entries, instances))
                 if !app.locked && id == app.scan =>
@@ -310,6 +331,7 @@ pub unsafe fn run() -> Result<()> {
             _ => {}
         }
         app.locked = session.is_locked();
+        let sharing = capture.update(app.locked);
         // AC and battery drivers may settle at different times after a plug event.
         let changed = std::mem::take(&mut app.power_changed);
         let settled = power_recheck.is_some_and(|at| Instant::now() >= at);
@@ -359,8 +381,20 @@ pub unsafe fn run() -> Result<()> {
             notification_state = next_notifications;
             app.recent = notification_state.recent.clone();
         }
-        let show_badge = !app.locked && notifications.is_some();
-        let badge_changed = notifications_changed || show_badge != app.notification_item.is_some();
+        let show_badge = !app.locked && (notifications.is_some() || sharing.is_some());
+        let badge_text = sharing.map_or_else(
+            || match notification_state.unseen {
+                0 => String::new(),
+                n => n.to_string(),
+            },
+            |uid| format!("Screen sharing · UID {uid}"),
+        );
+        let badge_changed = notifications_changed
+            || show_badge != app.notification_item.is_some()
+            || app
+                .notification_item
+                .as_ref()
+                .is_some_and(|i| i.label.text != badge_text);
         if badge_changed {
             app.notification_item = show_badge.then(|| {
                 let choice = Choice {
@@ -369,10 +403,7 @@ pub unsafe fn run() -> Result<()> {
                 };
                 Item {
                     label: Slot {
-                        text: match notification_state.unseen {
-                            0 => String::new(),
-                            n => n.to_string(),
-                        },
+                        text: badge_text,
                         icon: Some('🔔'),
                     },
                     behavior: Behavior::Button(choice),

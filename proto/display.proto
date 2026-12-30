@@ -1,8 +1,7 @@
 syntax = "proto3";
 package remote.display;
 
-import "fval.proto";
-option (fval.version) = "1";
+import "mesh/api/annotations.proto";
 
 // Power and access state for the display.
 enum DisplayState {
@@ -30,7 +29,7 @@ message DisplayContent {
 // Inactivity thresholds in seconds. Zero selects the provider default.
 message DisplaySettings {
   // Idle time before an active display locks.
-  uint32 lock_after_seconds = 1;
+  uint32 lock_after_seconds = 1 [(mesh.api.unit) = "s"];
   // Idle time before a locked display powers down.
-  uint32 sleep_after_seconds = 2;
+  uint32 sleep_after_seconds = 2 [(mesh.api.unit) = "s"];
 }

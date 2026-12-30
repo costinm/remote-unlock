@@ -251,6 +251,53 @@ pub(super) fn isolated(name: &str, frame: Option<&[u8]>) -> Result<()> {
     request(Path::new(SOCKET), name, frame)
 }
 
+pub(crate) fn start_documents() -> Result<UnixStream> {
+    mesh_bus::handoff::data_uid().context("shared data account disabled")?;
+    start_terminal(Path::new(SOCKET), "user-portal", None)
+}
+
+/// Only mesh-init's committed, root-owned mapping may select a launch profile.
+/// Its parent is searchable but deliberately not listable by the bar.
+pub(crate) fn start_chooser(uid: u32, program: &str) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if Some(uid) == mesh_bus::handoff::data_uid() {
+        ensure!(
+            program == "xdg-desktop-portal-gpui",
+            "user template requires GPUI"
+        );
+        return isolated("user-gpui", Some(&[]));
+    }
+    ensure!((10000..=19999).contains(&uid), "expected compartment UID");
+    let base = Path::new("/var/lib/mesh-compartments");
+    let trusted = |path: &Path| {
+        path.symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+    };
+    ensure!(
+        base.ancestors().all(trusted),
+        "unsafe compartment directory"
+    );
+    let active = instances()?;
+    let name = active
+        .iter()
+        .filter_map(|i| i.label().rsplit_once('@').map(|p| p.0))
+        .find(|name| trusted(&base.join(format!("{uid}-{name}"))))
+        .context("no active compartment for chooser")?;
+    let executable = |name| {
+        super::resolve(name)
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .context("missing portal executable")
+    };
+    let argv = [
+        executable("wayland-run")?,
+        "--bus".into(),
+        "--activation".into(),
+        "--".into(),
+        executable(program)?,
+    ];
+    confirm(start_terminal(Path::new(SOCKET), name, Some(&argv))?, &[])
+}
+
 pub(super) fn compartment(app: &super::Desktop, target: Option<&Target>, name: &str) -> Result<()> {
     let cmd = app.local_command(&read_entry(&app.path)?, target)?;
     let runner = super::resolve("wayland-run").context("missing wayland-run")?;

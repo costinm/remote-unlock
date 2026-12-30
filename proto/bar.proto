@@ -1,12 +1,10 @@
 syntax = "proto3";
 package remote.bar;
 
-import "fval.proto";
 import "display.proto";
 import "window.proto";
 import "notify.proto";
 import "form.proto";
-option (fval.version) = "1";
 
 // One bidirectional stream per master/display pair. Send authorized
 // snapshots on connect, then changes. Never replay actions or replies.

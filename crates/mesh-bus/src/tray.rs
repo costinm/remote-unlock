@@ -126,7 +126,7 @@ pub(super) fn register(
         .name(WATCHER)
 }
 
-async fn owner(conn: &Connection, name: &str) -> Result<String> {
+pub(crate) async fn owner(conn: &Connection, name: &str) -> Result<String> {
     Ok(conn
         .call_method(
             Some(BUS),

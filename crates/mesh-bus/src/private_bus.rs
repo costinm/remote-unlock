@@ -133,7 +133,7 @@ impl Notifications {
     }
 }
 
-pub struct Lease(UnixStream);
+pub struct Lease(pub(crate) UnixStream);
 
 impl Drop for Lease {
     fn drop(&mut self) {

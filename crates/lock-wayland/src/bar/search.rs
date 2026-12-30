@@ -106,6 +106,9 @@ impl Picker {
         for name in launch.compartments() {
             add(name);
         }
+        if default == Identity::User {
+            choices.push(("Shared files · /home/user".into(), Identity::User));
+        }
         let cursor = choices.iter().position(|(_, id)| *id == default);
         if let Some(cursor) = cursor {
             choices[cursor].0.push_str("  (default)");

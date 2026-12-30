@@ -589,6 +589,16 @@ impl Desktop {
         match &self.route {
             Route::Local => {
                 match identity {
+                    Identity::User => {
+                        ensure!(
+                            target.is_none(),
+                            "USER template does not accept open targets"
+                        );
+                        mesh_bus::handoff::data_uid().context("shared data account disabled")?;
+                        lock_common::launcher::validate_compartment(&self.id)?;
+                        return activation::isolated(&format!("user-app-{}", self.id), Some(&[]))
+                            .map(|_| None);
+                    }
                     Identity::Compartment(name) => {
                         return activation::compartment(self, target, &name).map(|_| None)
                     }

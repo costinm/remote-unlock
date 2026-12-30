@@ -1,8 +1,7 @@
 syntax = "proto3";
 package remote.window;
 
-import "fval.proto";
-option (fval.version) = "1";
+import "google/api/field_behavior.proto";
 
 message Window {
   // Nonzero host-local handle. Never reuse stale handles.
@@ -33,5 +32,5 @@ message InputRoute {
 // Request activation without unlocking or redirecting input.
 message ActivateWindow {
   // Live window handle on the addressed host.
-  uint64 id = 1 [(fval.required) = true];
+  uint64 id = 1 [(google.api.field_behavior) = REQUIRED];
 }

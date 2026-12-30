@@ -75,6 +75,7 @@ pub fn validate_compartment(name: &str) -> Result<()> {
 pub enum Identity {
     Session,
     System,
+    User,
     Compartment(String),
 }
 
@@ -117,6 +118,10 @@ impl LaunchPolicy {
     pub fn set_default(&mut self, id: &str, name: &str) -> Result<()> {
         let identity = match name {
             "system" => Identity::System,
+            "@user" => {
+                validate_compartment(id)?;
+                Identity::User
+            }
             "private" => {
                 validate_compartment(id)?;
                 Identity::Compartment(id.into())
@@ -152,6 +157,14 @@ mod tests {
     #[test]
     fn aliases_keep_unlisted_apps_isolated() {
         let mut policy = LaunchPolicy::default();
+        policy.set_default("editor", "@user").unwrap();
+        assert_eq!(policy.identity("editor", &Route::Local), Identity::User);
+        assert!(policy.set_default("../bad", "@user").is_err());
+        policy.set_default("editor", "user").unwrap();
+        assert_eq!(
+            policy.identity("editor", &Route::Local),
+            Identity::Compartment("user".into())
+        );
         for id in ["foot", "editor"] {
             policy.set_default(id, "dev").unwrap();
             assert_eq!(

@@ -47,11 +47,30 @@ pub fn bind(path: &std::path::Path, uid: u32) -> Result<(std::fs::File, UnixList
     Ok((dir, socket))
 }
 
-/// Mode 2751 explicitly selects numeric compartments instead of group access.
+/// The fixed shared-data account is opt-in. Never infer it from a client.
+pub fn data_uid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = std::env::var("MESH_USER_UID").ok()?.parse::<u32>().ok()?;
+    let home = std::fs::symlink_metadata("/home/user").ok()?;
+    (uid != 0
+        && uid != unsafe { libc::geteuid() }
+        && !(10000..=19999).contains(&uid)
+        && home.is_dir()
+        && home.uid() == uid
+        && home.gid() == uid
+        && home.mode() & 0o077 == 0)
+        .then_some(uid)
+}
+
+/// Mode 2751 selects numeric compartments and the optional data account.
 pub fn broker_peer(dir: &std::fs::File, stream: &UnixStream) -> std::io::Result<u32> {
     use std::os::unix::fs::MetadataExt;
     let uid = getsockopt(stream, sockopt::PeerCredentials)?.uid();
-    if uid == 0 || (dir.metadata()?.mode() & 1 != 0 && !(10000..=19999).contains(&uid)) {
+    if uid == 0
+        || (dir.metadata()?.mode() & 1 != 0
+            && !(10000..=19999).contains(&uid)
+            && Some(uid) != data_uid())
+    {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     Ok(uid)

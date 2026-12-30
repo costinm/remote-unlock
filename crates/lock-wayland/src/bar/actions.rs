@@ -32,6 +32,7 @@ pub(super) enum Request {
 }
 
 pub(super) enum Event {
+    Profile(String, String),
     Child(std::process::Child),
     Handlers(Open, Vec<Desktop>),
     Apps(u64, Vec<Desktop>, Vec<Instance>),
@@ -80,13 +81,22 @@ pub(super) fn start(
                         Request::Control(instance, action) => {
                             desktop::activation::apply(&instance, action)
                         }
-                        Request::Desktop(app, identity, open) => track(
-                            &events,
-                            match open {
+                        Request::Desktop(app, identity, open) => {
+                            let profile = match &identity {
+                                desktop::Identity::Compartment(name) => {
+                                    Some((app.id.clone(), name.clone()))
+                                }
+                                _ => None,
+                            };
+                            let child = match open {
                                 Some(open) => open.launch(app, identity)?,
                                 None => app.launch_with(None, identity)?,
-                            },
-                        ),
+                            };
+                            if let Some((id, name)) = profile {
+                                let _ = events.send(Event::Profile(id, name));
+                            }
+                            track(&events, child)
+                        }
                         Request::Action(call) => gateway
                             .as_ref()
                             .context("no gateway")

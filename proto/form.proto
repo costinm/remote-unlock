@@ -1,20 +1,23 @@
 syntax = "proto3";
 package remote.notify;
 
-import "fval.proto";
-option (fval.version) = "1";
+import "buf/validate/validate.proto";
+import "google/api/field_behavior.proto";
 
 // Action or choice. Keys are opaque and unique within a list.
 message MenuItem {
-  string key = 1 [(fval.required) = true, (fval.max) = "128 B"];
-  string label = 2 [(fval.max) = "512 B"];
-  string icon = 3 [(fval.max) = "80 B"];
+  string key = 1 [
+    (google.api.field_behavior) = REQUIRED,
+    (buf.validate.field).string.max_bytes = 128
+  ];
+  string label = 2 [(buf.validate.field).string.max_bytes = 512];
+  string icon = 3 [(buf.validate.field).string.max_bytes = 80];
   bool disabled = 4;
 }
 
 // A higher revision replaces the same publisher's form by ID.
 message Form {
-  string id = 1 [(fval.required) = true];
+  string id = 1 [(google.api.field_behavior) = REQUIRED];
   // Destination for a later FormReply. Omit for a live reply.
   string reply_to = 2;
   uint64 revision = 3;
@@ -22,14 +25,14 @@ message Form {
   uint64 expires_at = 4;
   repeated Field fields = 5;
   // Selecting one enabled action submits all answers.
-  repeated MenuItem actions = 6 [(fval.required) = true];
+  repeated MenuItem actions = 6 [(google.api.field_behavior) = REQUIRED];
 }
 
 // One input per field. Unsupported required inputs block submission.
 message Field {
   // Unique within the form.
-  string id = 1 [(fval.required) = true];
-  string label = 2 [(fval.required) = true];
+  string id = 1 [(google.api.field_behavior) = REQUIRED];
+  string label = 2 [(google.api.field_behavior) = REQUIRED];
   string help = 3;
   bool required = 4;
   Value initial = 5;
@@ -52,7 +55,7 @@ message TextInput {
 message ToggleInput {}
 
 message ChoiceInput {
-  repeated MenuItem items = 1 [(fval.required) = true];
+  repeated MenuItem items = 1 [(google.api.field_behavior) = REQUIRED];
   bool multiple = 2;
   // Filter locally.
   bool searchable = 3;
@@ -83,8 +86,8 @@ message Value {
 
 message Answer {
   // Field ID.
-  string id = 1 [(fval.required) = true];
-  Value value = 2 [(fval.required) = true];
+  string id = 1 [(google.api.field_behavior) = REQUIRED];
+  Value value = 2 [(google.api.field_behavior) = REQUIRED];
 }
 
 message Cancelled {}
@@ -92,7 +95,7 @@ message Cancelled {}
 // Accept at most one reply per current, unexpired form revision.
 message FormReply {
   // Form ID.
-  string id = 1 [(fval.required) = true];
+  string id = 1 [(google.api.field_behavior) = REQUIRED];
   uint64 revision = 2;
   oneof outcome {
     // Selected action key.
@@ -106,6 +109,6 @@ message FormReply {
 
 // Withdraw the publisher's form through the specified revision.
 message WithdrawForm {
-  string id = 1 [(fval.required) = true];
+  string id = 1 [(google.api.field_behavior) = REQUIRED];
   uint64 revision = 2;
 }

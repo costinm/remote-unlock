@@ -23,4 +23,6 @@ pub mod notifications;
 #[cfg(feature = "tray")]
 pub mod private_bus;
 #[cfg(feature = "tray")]
+pub mod portal;
+#[cfg(feature = "tray")]
 pub mod tray;

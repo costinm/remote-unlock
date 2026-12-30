@@ -8,7 +8,7 @@ target="$(uname -m)-unknown-linux-musl"
 release="target/$target/release"
 bins=(
     unlock barctl xdg-open desktop-cache desktop-launch lock-console lock-wayland
-    remote-notify mesh-input mesh-mic wayland-run mesh-bus bt-bus remote-audio
+    remote-notify mesh-input mesh-mic wayland-run user-portal mesh-bus bt-bus remote-audio
 )
 
 use_env() {

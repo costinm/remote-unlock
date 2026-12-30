@@ -1,9 +1,10 @@
 syntax = "proto3";
 package remote.notify;
 
-import "fval.proto";
+import "google/api/field_behavior.proto";
+import "google/api/visibility.proto";
+import "mesh/api/annotations.proto";
 import "notify.proto";
-option (fval.version) = "1";
 
 // Existing notify.sock method IDs for the local codec.
 message Empty {}
@@ -33,7 +34,7 @@ message Status {
 }
 
 message LocalDelivery {
-  Notification notification = 1 [(fval.required) = true];
+  Notification notification = 1 [(google.api.field_behavior) = REQUIRED];
   string app = 2;
   string topic = 3;
   // Unverified origin label.
@@ -44,7 +45,7 @@ message LocalDelivery {
   string stack_tag = 7;
   uint32 replaces_id = 8;
   // Negative uses policy. Zero disables expiry.
-  int32 timeout_ms = 9;
+  int32 timeout_ms = 9 [(mesh.api.unit) = "ms"];
   // Skip retention.
   bool transient = 10;
   // 1 (lowest) to 5 (highest).
@@ -54,52 +55,47 @@ message LocalDelivery {
 }
 
 service LocalNotifications {
-  option (fval.component) = "notify";
-  option (fval.component_id) = 1;
+  option (mesh.api.component_id) = 1;
 
+  // One-way publish notification.
   rpc Publish(Notification) returns (Empty) {
-    option (fval.method_id) = 1;
-    option (fval.visibility) = "private";
-    option (fval.tier) = "internal";
-    option (fval.execution) = "oneway";
+    option (mesh.api.id) = 1;
+    option (google.api.method_visibility).restriction = "PRIVATE,INTERNAL";
   }
+
   // Watch new deliveries by topic.
   rpc Watch(WatchOptions) returns (stream Notification) {
-    option (fval.method_id) = 2;
-    option (fval.visibility) = "private";
-    option (fval.tier) = "internal";
+    option (mesh.api.id) = 2;
+    option (google.api.method_visibility).restriction = "PRIVATE,INTERNAL";
   }
+
   // Get counts and available interfaces.
   rpc StatusReport(Empty) returns (Status) {
-    option (fval.method_id) = 3;
-    option (fval.visibility) = "private";
-    option (fval.tier) = "internal";
+    option (mesh.api.id) = 3;
+    option (google.api.method_visibility).restriction = "PRIVATE,INTERNAL";
   }
+
   // Deliver locally and return the assigned ID.
   rpc Deliver(LocalDelivery) returns (Target) {
-    option (fval.method_id) = 4;
-    option (fval.visibility) = "private";
-    option (fval.tier) = "internal";
+    option (mesh.api.id) = 4;
+    option (google.api.method_visibility).restriction = "PRIVATE,INTERNAL";
   }
-  // Dismiss active notifications.
+
+  // One-way dismiss active notifications.
   rpc Dismiss(Target) returns (Empty) {
-    option (fval.method_id) = 5;
-    option (fval.visibility) = "private";
-    option (fval.tier) = "internal";
-    option (fval.execution) = "oneway";
+    option (mesh.api.id) = 5;
+    option (google.api.method_visibility).restriction = "PRIVATE,INTERNAL";
   }
-  // Return a menu selection to its publisher.
+
+  // One-way return a menu selection to its publisher.
   rpc Action(Target) returns (Empty) {
-    option (fval.method_id) = 6;
-    option (fval.visibility) = "private";
-    option (fval.tier) = "internal";
-    option (fval.execution) = "oneway";
+    option (mesh.api.id) = 6;
+    option (google.api.method_visibility).restriction = "PRIVATE,INTERNAL";
   }
-  // Refresh counts and views.
+
+  // One-way refresh counts and views.
   rpc Refresh(Empty) returns (Empty) {
-    option (fval.method_id) = 7;
-    option (fval.visibility) = "private";
-    option (fval.tier) = "internal";
-    option (fval.execution) = "oneway";
+    option (mesh.api.id) = 7;
+    option (google.api.method_visibility).restriction = "PRIVATE,INTERNAL";
   }
 }
