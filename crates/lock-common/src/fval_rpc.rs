@@ -70,11 +70,22 @@ where
                     RawValue::StringOrBytes(b) => std::str::from_utf8(&b)
                         .context("component UTF-8")?
                         .to_string(),
+                    // Legacy fallback for callers still sending numeric component at tag 1.
                     RawValue::Uint(id) => match id {
                         0 | 1 => default_component.to_string(),
                         other => format!("@{other}"),
                     },
                     _ => bail!("fval component must be string or tag"),
+                };
+                component = Some(name);
+            }
+            Some(13) => {
+                let name = match value {
+                    RawValue::Uint(id) => match id {
+                        0 | 1 => default_component.to_string(),
+                        other => format!("@{other}"),
+                    },
+                    _ => bail!("fval cid (tag 13) must be uint"),
                 };
                 component = Some(name);
             }
@@ -87,6 +98,15 @@ where
                         .map(str::to_string)
                         .unwrap_or_else(|| format!("@{id}")),
                     _ => bail!("fval method must be string or numeric method_id"),
+                };
+                method = Some(name);
+            }
+            Some(14) if method.is_none() => {
+                let name = match value {
+                    RawValue::Uint(id) => map_method_id(id)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("@{id}")),
+                    _ => bail!("fval event (tag 14) must be uint"),
                 };
                 method = Some(name);
             }
@@ -226,14 +246,10 @@ pub fn encode_message(component: &str, method: &str, params: &JsonValue) -> Resu
     encode_request(component, method, None, params, None)
 }
 
-/// Encodes a `TaggedRecord` success reply (`1: "", 2: "", 3: id, 6: result`).
+/// Encodes a `TaggedRecord` success reply (`3: id, 6: result`).
 pub fn encode_result(id: &JsonValue, result: &JsonValue) -> Result<Vec<u8>> {
     let mut enc = Encoder::to_vec();
     enc.begin_tagged()?;
-    enc.u64(1)?;
-    enc.bytes(b"")?;
-    enc.u64(2)?;
-    enc.bytes(b"")?;
     enc.u64(3)?;
     write_json(&mut enc, id)?;
     enc.u64(6)?;
@@ -242,7 +258,7 @@ pub fn encode_result(id: &JsonValue, result: &JsonValue) -> Result<Vec<u8>> {
     Ok(enc.finish_vec())
 }
 
-/// Encodes a `TaggedRecord` error reply (`1: "", 2: "", 3: id|null, 7: {code, message}`).
+/// Encodes a `TaggedRecord` error reply (`3: id|null, 7: {code, message}`).
 pub fn encode_error(id: Option<&JsonValue>, code: i32, message: &str) -> Result<Vec<u8>> {
     let err_obj = json::obj(vec![
         ("code", JsonValue::Int(i64::from(code))),
@@ -250,10 +266,6 @@ pub fn encode_error(id: Option<&JsonValue>, code: i32, message: &str) -> Result<
     ]);
     let mut enc = Encoder::to_vec();
     enc.begin_tagged()?;
-    enc.u64(1)?;
-    enc.bytes(b"")?;
-    enc.u64(2)?;
-    enc.bytes(b"")?;
     enc.u64(3)?;
     write_json(&mut enc, id.unwrap_or(&JsonValue::Null))?;
     enc.u64(7)?;
@@ -522,8 +534,6 @@ mod tests {
         let long_str = "A".repeat(120);
         let mut enc = Encoder::to_vec();
         enc.begin_tagged().unwrap();
-        enc.u64(1).unwrap();
-        enc.u64(1).unwrap(); // default component tag
         enc.u64(2).unwrap();
         enc.u64(1).unwrap(); // method_id = 1 ("report")
         enc.u64(3).unwrap();
@@ -534,6 +544,9 @@ mod tests {
         enc.bytes(long_str.as_bytes()).unwrap();
         enc.u64(2).unwrap();
         enc.u64(45).unwrap();
+        enc.end().unwrap();
+        enc.u64(13).unwrap();
+        enc.u64(1).unwrap(); // default component cid
         enc.eom().unwrap();
 
         let bytes = enc.finish_vec();
@@ -568,8 +581,12 @@ mod tests {
             decoded_ok.get("ok").and_then(JsonValue::as_bool),
             Some(true)
         );
+        let ok_keys: Vec<_> = fields(&ok_bytes).unwrap().into_iter().filter_map(|(k, _)| k.as_u64()).collect();
+        assert_eq!(ok_keys, vec![3, 6]);
 
         let err_bytes = encode_error(Some(&JsonValue::Int(42)), -32602, "bad field").unwrap();
+        let err_keys: Vec<_> = fields(&err_bytes).unwrap().into_iter().filter_map(|(k, _)| k.as_u64()).collect();
+        assert_eq!(err_keys, vec![3, 7]);
         let err = decode_reply(&err_bytes).unwrap_err();
         assert!(err.to_string().contains("bad field"));
     }

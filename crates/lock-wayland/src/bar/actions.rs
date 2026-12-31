@@ -1,7 +1,7 @@
 //! Delivers user-selected, locally configured calls to a trusted mesh gateway.
 
 use super::{
-    config::{Action, Gateway},
+    config::{self, Action, Gateway},
     desktop::{
         self,
         open::{Open, Reply},
@@ -88,12 +88,24 @@ pub(super) fn start(
                                 }
                                 _ => None,
                             };
+                            // Local-route choices feed the launch cache; the
+                            // picker stays available to change them later.
+                            let cached = config::cache_key(&app.id, &identity)
+                                .filter(|_| app.route == desktop::Route::Local)
+                                .map(|name| (app.id.clone(), name));
                             let child = match open {
                                 Some(open) => open.launch(app, identity)?,
                                 None => app.launch_with(None, identity)?,
                             };
                             if let Some((id, name)) = profile {
                                 let _ = events.send(Event::Profile(id, name));
+                            }
+                            if let Some((id, name)) = cached {
+                                if let Err(err) = super::config::remember_choice(&id, &name) {
+                                    lock_common::log_error!(
+                                        "lock-wayland: launch cache: {err:#}"
+                                    );
+                                }
                             }
                             track(&events, child)
                         }
@@ -118,6 +130,9 @@ pub(super) fn start(
         })?;
     Ok(tx)
 }
+
+/// Cache the last identity used for a Local app so the next launch reuses it.
+/// The picker stays available; a new choice overwrites the entry.
 
 fn track(events: &channel::Sender<Event>, child: Option<std::process::Child>) -> Result<()> {
     if let Some(child) = child {
@@ -188,7 +203,7 @@ mod tests {
             let (mut socket, _) = listener.accept()?;
             let mut message = Vec::new();
             socket.read_to_end(&mut message)?;
-            assert!(message.starts_with(&[0xf4, 1, 3, 2, 2, 3, 1]));
+            assert!(message.starts_with(&[0xf4, 2, 2, 3, 1]) && message.ends_with(&[13, 3, 0xff]));
             socket.write_all(&[0xf4, 3, 1, 7, 1, 0xff])?;
             Ok(())
         });

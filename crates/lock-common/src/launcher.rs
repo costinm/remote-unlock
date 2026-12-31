@@ -20,8 +20,6 @@ impl App {
     pub fn start_message(&self) -> Result<Vec<u8>> {
         let mut e = Encoder::to_vec();
         e.begin_tagged()?;
-        e.u64(1)?;
-        e.u64(3)?; // mesh-init
         e.u64(2)?;
         e.u64(2)?; // Start
         e.u64(3)?;
@@ -35,6 +33,8 @@ impl App {
             e.u64(9)?;
             e.bytes(host.as_bytes())?;
         }
+        e.u64(13)?;
+        e.u64(3)?; // mesh-init
         e.end()?;
         Ok(e.finish_vec())
     }

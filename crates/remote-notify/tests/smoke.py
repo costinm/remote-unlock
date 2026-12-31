@@ -803,15 +803,15 @@ forward = true
         # Open a Part 1 fval::wire subscription directly on seat-local/notify.sock.
         fval_sub = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         fval_sub.connect(str(notify_sock_path))
-        fval_sub.sendall(bytes.fromhex("f4 01 01 02 02 ff"))
+        fval_sub.sendall(bytes.fromhex("f4 02 02 0d 01 ff"))
         run([binary,"send","--topic","infra/disk","-p","5","--tag","disk,root","Low disk on /","95% used"],env,check=True)
         first = _recv_fval_record(fval_sub)
-        assert first == {1:1,2:1,5:{1:"Low disk on /",2:"95% used",3:4,4:["disk","root"]}}, first
+        assert first == {2:1,5:{1:"Low disk on /",2:"95% used",3:4,4:["disk","root"]},13:1}, first
         run([binary,"send","Lunch?","At noon"],env,check=True)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
             client.connect(str(notify_sock_path))
-            client.sendall(bytes.fromhex("f4 01 01 02 01 05 f4 01") + _fval_str("Temp 42C")
-                           + b"\x02" + _fval_str("Sensor node1") + bytes.fromhex("03 04 ff ff"))
+            client.sendall(bytes.fromhex("f4 02 01 05 f4 01") + _fval_str("Temp 42C")
+                           + b"\x02" + _fval_str("Sensor node1") + bytes.fromhex("03 04 ff 0d 01 ff"))
 
         # CLI renders the three typed deliveries as JSON lines.
         ev_buf = bytearray()
@@ -852,7 +852,7 @@ forward = true
         fw_titles = {r[5][1]: r for r in fw}
         assert set(fw_titles.keys()) == {"Low disk on /", "Temp 42C"}, fw_titles
         for rec in fw:
-            assert rec[1] == rec[2] == 1 and 3 not in rec and rec[9] == "ntfy/alerts", rec
+            assert rec[13] == rec[2] == 1 and 3 not in rec and rec[9] == "ntfy/alerts", rec
 
         # Verify list --json prints canonical ntfy fields for all 3 stored notifications.
         listed_json = run([binary, "list", "--json"], env, check=True).stdout.strip().splitlines()
@@ -869,13 +869,13 @@ forward = true
         # A live native sender gets the chosen key on the delivery connection.
         with socket.socket(socket.AF_UNIX) as origin:
             origin.connect(str(notify_sock_path))
-            origin.sendall(bytes.fromhex("f4 01 01 02 04 03 01 05 f4 01 f4 01")
+            origin.sendall(bytes.fromhex("f4 02 04 03 01 05 f4 01 f4 01")
                            + _fval_str("Device") + b"\x05" + _fval_str("bluetooth")
                            + bytes.fromhex("06 f1 f4 01") + _fval_str("devices")
-                           + b"\x02" + _fval_str("Devices") + b"\xff" * 5)
+                           + b"\x02" + _fval_str("Devices") + b"\xff" * 4 + b"\x0d\x01\xff")
             assigned = _recv_fval_record(origin)[6][1]
             run([binary, "action", str(assigned), "devices"], env, check=True)
-            assert _recv_fval_record(origin) == {1: 1, 2: 6, 5: {1: assigned, 2: "devices"}}
+            assert _recv_fval_record(origin) == {2: 6, 5: {1: assigned, 2: "devices"}, 13: 1}
         bar.terminate()
         bar.wait(timeout=5)
         bar = None

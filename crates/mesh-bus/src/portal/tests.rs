@@ -173,7 +173,7 @@ fn chooser_is_lazy_and_failure_does_not_fall_back() {
             10123,
             &bus,
             gtk(|uid, program| {
-                assert_eq!(program, "mesh-portal-gtk");
+                assert_eq!(program, "xdg-desktop-portal-gtk");
                 LAUNCHED.store(uid, Ordering::SeqCst);
                 anyhow::bail!("unavailable")
             }),

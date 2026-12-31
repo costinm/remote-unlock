@@ -2,11 +2,12 @@
 
 use anyhow::{ensure, Context, Result};
 use lock_common::bar::{Menu, MenuOrigin, Slot};
-use lock_common::launcher::{App, LaunchPolicy};
+use lock_common::launcher::{App, Identity, LaunchPolicy};
 use lock_common::{auth, json::JsonValue};
 use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt, path::PathBuf};
 
 const MAX_CONFIG: u64 = 64 * 1024;
+const MAX_CACHE: u64 = 16 * 1024;
 pub(super) const MAX_OPTIONS: usize = 8;
 const MAX_RIGHT: usize = 8;
 pub(super) const REGIONS: [&str; 3] = ["left", "center", "right"];
@@ -17,9 +18,88 @@ pub(super) struct Config {
     pub launch: LaunchPolicy,
     pub apps: Vec<App>,
     pub app_dirs: Vec<PathBuf>,
+    pub portal: Portal,
     pub gateway: Option<Gateway>,
     pub regions: [Vec<Item>; 3],
 }
+
+/// Portals are apps with activation semantics: the same identity model, no
+/// special dbus handling. `chooser` picks the FileChooser backend program;
+/// `chooser` and `documents` pick the identity running the shared-account
+/// portal process. Per-app choosers inside a compartment are always per-app.
+#[derive(Clone, Debug)]
+pub(super) struct Portal {
+    pub backend: String,
+    pub chooser: PortalIdentity,
+    pub documents: PortalIdentity,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PortalIdentity {
+    App,
+    User,
+    System,
+}
+
+impl Default for Portal {
+    fn default() -> Self {
+        Self {
+            backend: "gpui".into(),
+            chooser: PortalIdentity::User,
+            documents: PortalIdentity::User,
+        }
+    }
+}
+
+impl PortalIdentity {
+    fn parse(value: &JsonValue, role: &str) -> Result<Self> {
+        match value.as_str() {
+            Some("app") => match role {
+                "chooser" => Ok(Self::App),
+                _ => anyhow::bail!("portal.{role} cannot run per app; use user or system"),
+            },
+            Some("user") => Ok(Self::User),
+            Some("system") => Ok(Self::System),
+            _ => anyhow::bail!("portal.{role} must be app, user or system"),
+        }
+    }
+
+    fn parse_launch(role: &str, value: &JsonValue) -> Result<Self> {
+        Self::parse(value, role)
+    }
+}
+
+fn parse_portal(value: &JsonValue) -> Result<Portal> {
+    check_fields(value, &["backend", "chooser", "documents"])?;
+    let backend = value
+        .get("backend")
+        .map(|_| {
+            let s = field(value, "backend")?;
+            ensure!(
+                s.len() <= 32
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+                "invalid portal backend"
+            );
+            Ok(s.to_owned())
+        })
+        .transpose()?
+        .unwrap_or_else(|| "gpui".into());
+    Ok(Portal {
+        backend,
+        chooser: value
+            .get("chooser")
+            .map(|v| PortalIdentity::parse_launch("chooser", v))
+            .transpose()?
+            .unwrap_or(PortalIdentity::User),
+        documents: value
+            .get("documents")
+            .map(|v| PortalIdentity::parse_launch("documents", v))
+            .transpose()?
+            .unwrap_or(PortalIdentity::User),
+    })
+}
+
 
 fn parse_launch(value: &JsonValue) -> Result<LaunchPolicy> {
     check_fields(value, &["default", "compartments", "defaults"])?;
@@ -128,7 +208,13 @@ impl Config {
         let mut text = String::new();
         file.take(MAX_CONFIG + 1).read_to_string(&mut text)?;
         ensure!(text.len() as u64 <= MAX_CONFIG, "bar config is too large");
-        Self::parse(&text).with_context(|| format!("parse {}", path.display()))
+        let mut config = Self::parse(&text)
+            .with_context(|| format!("parse {}", path.display()))?;
+        // The last identity picked for an app wins over static defaults; the
+        // picker stays available to change it.
+        load_cache(dir, &mut config.launch)
+            .with_context(|| format!("read {}", dir.join("launch-cache.toml").display()))?;
+        Ok(config)
     }
 
     pub(super) fn parse(text: &str) -> Result<Self> {
@@ -136,7 +222,8 @@ impl Config {
         check_fields(
             &root,
             &[
-                "gateway", "apps", "app_dirs", "left", "center", "right", "launch", "timezone",
+                "gateway", "apps", "app_dirs", "left", "center", "right", "launch", "portal",
+                "timezone",
             ],
         )?;
         let mut app_dirs = Vec::new();
@@ -215,6 +302,7 @@ impl Config {
                 .map(parse_launch)
                 .transpose()?
                 .unwrap_or_default(),
+            portal: root.get("portal").map(parse_portal).transpose()?.unwrap_or_default(),
             app_dirs,
             gateway,
             regions,
@@ -428,6 +516,117 @@ fn label(value: &JsonValue) -> Result<Slot> {
     Ok(slot)
 }
 
+/// Cache key for a launch identity, in `launch.defaults` grammar.
+/// `Session` is a fixed managed route and is never cached.
+pub(super) fn cache_key(id: &str, identity: &Identity) -> Option<String> {
+    match identity {
+        Identity::Session => None,
+        Identity::System => Some("system".into()),
+        Identity::User => Some("@user".into()),
+        Identity::Compartment(name) => {
+            if name == id {
+                Some("private".into())
+            } else {
+                Some(name.clone())
+            }
+        }
+    }
+}
+
+/// Persist the last identity used for an app so the next launch skips the
+/// decision. The picker stays available and writes a new entry.
+pub(super) fn remember_choice(id: &str, name: &str) -> Result<()> {
+    write_cache(&auth::config_dir()?, id, name)
+}
+
+fn write_cache(dir: &std::path::Path, id: &str, name: &str) -> Result<()> {
+    let path = dir.join("launch-cache.toml");
+    let mut entries = read_cache(&path)?;
+    entries.insert(id.to_owned(), name.to_owned());
+    let mut text = String::from("# Written by the bar; last launch identity per app.\n[defaults]\n");
+    for (key, value) in entries.iter() {
+        text.push_str(&format!(
+            "{} = {}\n",
+            toml_quote(key),
+            toml_quote(value)
+        ));
+    }
+    ensure!(text.len() as u64 <= MAX_CACHE, "launch cache too large");
+    let tmp = dir.join(".launch-cache.toml.tmp");
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("write {}", tmp.display()))?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, &path).with_context(|| format!("rename {}", path.display()))?;
+    Ok(())
+}
+
+fn toml_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04X}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn read_cache(path: &std::path::Path) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut map = std::collections::BTreeMap::new();
+    let file = match OpenOptions::new().read(true).open(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(map),
+        result => result.with_context(|| format!("open {}", path.display()))?,
+    };
+    let mut text = String::new();
+    (&file)
+        .take(MAX_CACHE + 1)
+        .read_to_string(&mut text)?;
+    ensure!(text.len() as u64 <= MAX_CACHE, "launch cache is too large");
+    let root: toml::Value = text
+        .parse()
+        .with_context(|| format!("parse {}", path.display()))?;
+    let defaults = root
+        .get("defaults")
+        .and_then(|v| v.as_table())
+        .context("launch cache needs [defaults]")?;
+    for (key, value) in defaults {
+        let name = value.as_str().context("cache values must be strings")?;
+        ensure!(
+            key.len() <= 255
+                && !key.is_empty()
+                && !key.contains(['/', '\0'])
+                && name.len() <= 128,
+            "invalid launch cache entry {key:?}"
+        );
+        map.insert(key.clone(), name.to_owned());
+    }
+    Ok(map)
+}
+
+fn load_cache(dir: &std::path::Path, launch: &mut LaunchPolicy) -> Result<()> {
+    let entries = read_cache(&dir.join("launch-cache.toml"))?;
+    for (id, name) in entries {
+        // Cached names come from validated picker input; invalid entries
+        // (config changed since) are skipped, never fatal.
+        let _ = launch.set_default(&id, &name);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,6 +734,85 @@ mod tests {
         assert_eq!(Config::load_dir(dir)?.app_dirs, [PathBuf::from("/new")]);
         std::fs::write(dir.join("bar.toml"), "invalid")?;
         assert!(Config::load_dir(dir).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn portal_section_validates_identities() {
+        let config = Config::parse(
+            r#"
+            [portal]
+            backend = "gtk4"
+            chooser = "system"
+            documents = "user"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(config.portal.backend, "gtk4");
+        assert_eq!(config.portal.chooser, PortalIdentity::System);
+        assert_eq!(config.portal.documents, PortalIdentity::User);
+        // Defaults preserve the shipped behavior.
+        let default = Config::parse("").unwrap().portal;
+        assert_eq!(default.backend, "gpui");
+        assert_eq!(default.chooser, PortalIdentity::User);
+        assert_eq!(default.documents, PortalIdentity::User);
+        assert!(Config::parse("[portal]\ndocuments = \"app\"").is_err());
+        assert!(Config::parse("[portal]\nchooser = \"root\"").is_err());
+        assert!(Config::parse("[portal]\nbackend = \"../sh\"").is_err());
+        assert!(Config::parse("[portal]\nunknown = \"gpui\"").is_err());
+    }
+
+    #[test]
+    fn launch_cache_wins_over_defaults_and_round_trips() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        std::fs::write(
+            dir.join("bar.toml"),
+            "[launch.defaults]\nfoot = \"dev\"\n",
+        )?;
+        super::write_cache(dir, "foot", "system").context("write")?;
+        super::write_cache(dir, "editor", "@user").context("write")?;
+        let config = Config::load_dir(dir)?;
+        let local = lock_common::launcher::Route::Local;
+        assert_eq!(
+            config.launch.identity("foot", &local),
+            lock_common::launcher::Identity::System
+        );
+        assert_eq!(
+            config.launch.identity("editor", &local),
+            lock_common::launcher::Identity::User
+        );
+        // Unknown apps keep their private compartment.
+        assert_eq!(
+            config.launch.identity("other", &local),
+            lock_common::launcher::Identity::Compartment("other".into())
+        );
+        // cache_key mirrors the defaults grammar.
+        assert_eq!(
+            cache_key("foot", &lock_common::launcher::Identity::System).as_deref(),
+            Some("system")
+        );
+        assert_eq!(
+            cache_key("foot", &lock_common::launcher::Identity::Compartment("foot".into()))
+                .as_deref(),
+            Some("private")
+        );
+        assert_eq!(
+            cache_key("foot", &lock_common::launcher::Identity::Compartment("dev".into()))
+                .as_deref(),
+            Some("dev")
+        );
+        assert!(cache_key("foot", &lock_common::launcher::Identity::Session).is_none());
+        // Invalid cached values are skipped, not fatal.
+        std::fs::write(
+            dir.join("launch-cache.toml"),
+            "[defaults]\nfoot = \"../bad\"\n",
+        )?;
+        let config = Config::load_dir(dir)?;
+        assert_eq!(
+            config.launch.identity("foot", &local),
+            lock_common::launcher::Identity::Compartment("dev".into())
+        );
         Ok(())
     }
 }

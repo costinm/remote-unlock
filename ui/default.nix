@@ -135,6 +135,11 @@ let
       pavucontrol
       xdg-desktop-portal
       xdg-desktop-portal-wlr
+      # Chooser backends selectable with `portal.backend` (portal.rs):
+      # gpui ships above; gtk is also the fallback backend for every
+      # interface gpui/wlr do not implement (notification, print, access...).
+      # The gtk package ships both gtk and gtk4 portal binaries.
+      xdg-desktop-portal-gtk
       dbus
       at-spi2-core
       # Clients require a host Bluetooth service and authorization.
@@ -146,9 +151,12 @@ let
     ]);
     postBuild = ''
       # XDG_DESKTOP_PORTAL_DIR also selects the configuration directory.
+      # gpui owns FileChooser and Settings; wlr owns capture; gtk is the
+      # fallback for every other interface (default=), so portal requests
+      # never land on "no backend".
       cat > "$out/share/xdg-desktop-portal/portals/wlroots-portals.conf" <<'EOF'
       [preferred]
-      default=none
+      default=gtk
       org.freedesktop.impl.portal.FileChooser=gpui
       org.freedesktop.impl.portal.Settings=gpui
       org.freedesktop.impl.portal.ScreenCast=wlr

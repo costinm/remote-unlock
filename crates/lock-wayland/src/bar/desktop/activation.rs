@@ -13,7 +13,7 @@ use std::{
         unix::{net::UnixStream, process::CommandExt},
     },
     path::{Path, PathBuf},
-    process::Stdio,
+    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -253,19 +253,81 @@ pub(super) fn isolated(name: &str, frame: Option<&[u8]>) -> Result<()> {
 
 pub(crate) fn start_documents() -> Result<UnixStream> {
     mesh_bus::handoff::data_uid().context("shared data account disabled")?;
-    start_terminal(Path::new(SOCKET), "user-portal", None)
+    match super::super::config::Config::load()?.portal.documents {
+        super::super::config::PortalIdentity::User => {
+            start_terminal(Path::new(SOCKET), "user-portal", None)
+        }
+        super::super::config::PortalIdentity::System => {
+            // Same activation path as the user template, run directly with
+            // the desktop's authority. The socket pairs with the portal stdin.
+            let (client, child) = UnixStream::pair()?;
+            let stdin = child
+                .as_fd()
+                .try_clone_to_owned()
+                .map(Stdio::from)
+                .context("duplicate portal stdin")?;
+            let runner = super::resolve("wayland-run").context("missing wayland-run")?;
+            let portal = super::resolve("user-portal").context("missing user-portal")?;
+            Command::new(runner)
+                .arg("--bus")
+                .arg(portal)
+                .stdin(stdin)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context("start user-portal")?;
+            drop(child);
+            Ok(client)
+        }
+        super::super::config::PortalIdentity::App => {
+            anyhow::bail!("documents portal cannot run per app")
+        }
+    }
 }
 
-/// Only mesh-init's committed, root-owned mapping may select a launch profile.
-/// Its parent is searchable but deliberately not listable by the bar.
+/// The configured identity runs the shared-account chooser. Per-app choosers
+/// inside a numeric compartment are always per-app; only mesh-init's
+/// committed, root-owned mapping may select a launch profile. Its parent is
+/// searchable but deliberately not listable by the bar.
 pub(crate) fn start_chooser(uid: u32, program: &str) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     if Some(uid) == mesh_bus::handoff::data_uid() {
-        ensure!(
-            program == "xdg-desktop-portal-gpui",
-            "user template requires GPUI"
-        );
-        return isolated("user-gpui", Some(&[]));
+        match super::super::config::Config::load()?.portal.chooser {
+            super::super::config::PortalIdentity::App => {
+                anyhow::bail!("shared chooser cannot run per app; set portal.chooser")
+            }
+            super::super::config::PortalIdentity::User => {
+                // Fixed mesh-init template `user-<backend>`, e.g. user-gpui.
+                let short = program
+                    .strip_prefix("xdg-desktop-portal-")
+                    .or_else(|| program.strip_prefix("mesh-portal-"))
+                    .unwrap_or(program);
+                return isolated(&format!("user-{short}"), Some(&[]));
+            }
+            super::super::config::PortalIdentity::System => {
+                // Run directly with the desktop's authority; the chooser
+                // registers on the desktop UID's private bus itself.
+                let (client, child) = UnixStream::pair()?;
+                let stdin = child
+                    .as_fd()
+                    .try_clone_to_owned()
+                    .map(Stdio::from)
+                    .context("duplicate chooser stdin")?;
+                let runner = super::resolve("wayland-run").context("missing wayland-run")?;
+                let binary = super::resolve(program)
+                    .with_context(|| format!("missing portal executable {program}"))?;
+                Command::new(runner)
+                    .args(["--bus", "--activation"])
+                    .arg(binary)
+                    .stdin(stdin)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("start chooser")?;
+                drop(child);
+                return confirm(client, &[]);
+            }
+        }
     }
     ensure!((10000..=19999).contains(&uid), "expected compartment UID");
     let base = Path::new("/var/lib/mesh-compartments");

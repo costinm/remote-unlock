@@ -43,7 +43,10 @@ impl Chooser {
         // Only the desktop process selects this pair. No caller-supplied
         // service name, environment, path or command line reaches mesh-init.
         let (name, program) = match value {
-            "gtk" => (GTK, "mesh-portal-gtk"),
+            "gtk" => (
+                GTK,
+                "xdg-desktop-portal-gtk",
+            ),
             "gtk4" => (
                 "org.freedesktop.impl.portal.desktop.gtk4",
                 "xdg-desktop-portal-gtk4",
@@ -56,7 +59,7 @@ impl Chooser {
                 "org.freedesktop.impl.portal.desktop.gpui",
                 "xdg-desktop-portal-gpui",
             ),
-            _ => anyhow::bail!("unknown MESH_FILE_CHOOSER backend"),
+            _ => anyhow::bail!("unknown portal backend {value:?}"),
         };
         Ok(Self {
             name,
@@ -72,11 +75,16 @@ pub async fn install(
     launch: Launch,
     documents: Documents,
     capture: Capture,
+    backend: Option<&str>,
 ) -> Result<Lease> {
     let video = std::env::var("MESH_SCREENCAST_UIDS")
         .is_ok_and(|list| list.split(',').any(|s| s.parse::<u32>() == Ok(uid)));
-    let mut chooser =
-        Chooser::configured(&std::env::var("MESH_FILE_CHOOSER").unwrap_or_else(|_| "gpui".into()))?;
+    // The bar passes its configured backend; a bare broker keeps the
+    // environment override. Config wins, the environment is the fallback.
+    let configured = backend
+        .map(str::to_owned)
+        .unwrap_or_else(|| std::env::var("MESH_FILE_CHOOSER").unwrap_or_else(|_| "gpui".into()));
+    let mut chooser = Chooser::configured(&configured)?;
     if (10000..=19999).contains(&uid)
         && std::env::var("MESH_DOCUMENT_UIDS")
             .is_ok_and(|list| list.split(',').any(|s| s.parse::<u32>() == Ok(uid)))

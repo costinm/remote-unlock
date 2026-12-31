@@ -64,10 +64,10 @@ impl Slot {
     }
 }
 
-// Endpoint-local one-way FVal: component 1, OpenApps / OpenWindows.
-pub const APPS: &[u8] = &[0xf4, 1, 1, 2, 1, 0xff];
-pub const WINDOWS: &[u8] = &[0xf4, 1, 1, 2, 2, 0xff];
-pub const NOTIFICATIONS: &[u8] = &[0xf4, 1, 1, 2, 4, 0xff];
+// Endpoint-local one-way FVal: cid 1, OpenApps / OpenWindows / OpenNotifications.
+pub const APPS: &[u8] = &[0xf4, 2, 1, 13, 1, 0xff];
+pub const WINDOWS: &[u8] = &[0xf4, 2, 2, 13, 1, 0xff];
+pub const NOTIFICATIONS: &[u8] = &[0xf4, 2, 4, 13, 1, 0xff];
 
 #[test]
 fn publisher_label_preserves_unicode_and_stays_on_one_line() {
@@ -114,13 +114,15 @@ pub fn open_frame(target: &str) -> Result<Vec<u8>> {
     );
     let mut e = fval::wire::Encoder::to_vec();
     e.begin_tagged()?;
-    for v in [1, 1, 2, 3, 3, 1, 5] {
+    for v in [2, 3, 3, 1, 5] {
         e.u64(v)?;
     }
     e.begin_tagged()?;
     e.u64(1)?;
     e.bytes(target.as_bytes())?;
     e.end()?;
+    e.u64(13)?;
+    e.u64(1)?;
     e.end()?;
     Ok(e.finish_vec())
 }

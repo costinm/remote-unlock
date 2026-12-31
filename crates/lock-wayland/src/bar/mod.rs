@@ -179,6 +179,13 @@ pub unsafe fn run() -> Result<()> {
     .ok();
     let capture = mesh_bus::portal::Capture::default();
     capture.update(session.is_locked());
+    // Read once on this thread; the mesh-bus worker never touches config.
+    let portal_backend = config::Config::load()
+        .map(|config| config.portal.backend)
+        .unwrap_or_else(|err| {
+            lock_common::log_error!("lock-wayland: portal config: {err:#}");
+            "gpui".to_owned()
+        });
     if let Some(broker) = mesh_bus::Broker::for_desktop().unwrap_or_else(|err| {
         lock_common::log_error!("lock-wayland: private buses unavailable: {err:#}");
         None
@@ -200,6 +207,7 @@ pub unsafe fn run() -> Result<()> {
                         desktop::activation::start_chooser,
                         desktop::activation::start_documents,
                         capture.clone(),
+                        Some(&portal_backend),
                     )
                     .await
                     .map_err(|_| {

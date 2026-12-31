@@ -88,11 +88,11 @@ pub fn decode(bytes: &[u8]) -> Result<Message> {
     let mut id = None;
     for field in fields(decode_raw(bytes)?)? {
         match field? {
-            (1, RawValue::Uint(v)) => component = Some(v),
             (2, RawValue::Uint(v)) => method = Some(v),
             (3, RawValue::Uint(v)) => id = Some(v),
             (3 | 6 | 7, _) => bail!("invalid request"),
             (5, v) => body = Some(v),
+            (13, RawValue::Uint(v)) => component = Some(v),
             _ => {}
         }
     }
@@ -318,8 +318,6 @@ fn put_notification(e: &mut Encoder<Vec<u8>>, n: &IncomingNotification) -> Resul
 fn header(method: u32, request: bool) -> Result<Encoder<Vec<u8>>> {
     let mut e = Encoder::to_vec();
     e.begin_tagged()?;
-    e.u64(1)?;
-    e.u64(COMPONENT_NOTIFY.into())?;
     e.u64(2)?;
     e.u64(method.into())?;
     if request {
@@ -334,6 +332,11 @@ fn finish(mut e: Encoder<Vec<u8>>) -> Result<Vec<u8>> {
     ensure!(bytes.len() <= MAX_FRAME, "notification too large");
     Ok(bytes)
 }
+fn finish_request(mut e: Encoder<Vec<u8>>) -> Result<Vec<u8>> {
+    e.u64(13)?;
+    e.u64(COMPONENT_NOTIFY.into())?;
+    finish(e)
+}
 pub fn publish(n: &IncomingNotification, to: Option<&str>) -> Result<Vec<u8>> {
     let mut e = header(METHOD_NOTIFY_PUBLISH, false)?;
     e.u64(5)?;
@@ -342,7 +345,7 @@ pub fn publish(n: &IncomingNotification, to: Option<&str>) -> Result<Vec<u8>> {
         e.u64(9)?;
         e.bytes(dest.as_bytes())?;
     }
-    finish(e)
+    finish_request(e)
 }
 pub fn deliver(n: &IncomingNotification) -> Result<Vec<u8>> {
     let mut e = header(METHOD_NOTIFY_DELIVER, true)?;
@@ -372,7 +375,7 @@ pub fn deliver(n: &IncomingNotification) -> Result<Vec<u8>> {
     e.u64(11)?;
     e.u64(n.priority.into())?;
     e.end()?;
-    finish(e)
+    finish_request(e)
 }
 pub fn watch(locked: bool, topics: &[String]) -> Result<Vec<u8>> {
     let mut e = header(METHOD_NOTIFY_WATCH, false)?;
@@ -387,7 +390,7 @@ pub fn watch(locked: bool, topics: &[String]) -> Result<Vec<u8>> {
     }
     e.end()?;
     e.end()?;
-    finish(e)
+    finish_request(e)
 }
 pub fn target(id: u32, key: Option<&str>) -> Result<Vec<u8>> {
     let mut e = header(
@@ -407,13 +410,13 @@ pub fn target(id: u32, key: Option<&str>) -> Result<Vec<u8>> {
         e.bytes(key.as_bytes())?;
     }
     e.end()?;
-    finish(e)
+    finish_request(e)
 }
 pub fn refresh() -> Result<Vec<u8>> {
-    finish(header(METHOD_NOTIFY_REFRESH, false)?)
+    finish_request(header(METHOD_NOTIFY_REFRESH, false)?)
 }
 pub fn status() -> Result<Vec<u8>> {
-    finish(header(METHOD_NOTIFY_STATUSREPORT, true)?)
+    finish_request(header(METHOD_NOTIFY_STATUSREPORT, true)?)
 }
 
 #[derive(Default, Debug, PartialEq)]
@@ -511,8 +514,8 @@ mod tests {
         assert_eq!(
             frame,
             [
-                0xf4, 1, 1, 2, 1, 5, 0xf4, 1, 0x81, 65, 2, 0x81, 66, 3, 4, 4, 0xf1, 0x81, 67, 0xff,
-                0xff, 0xff
+                0xf4, 2, 1, 5, 0xf4, 1, 0x81, 65, 2, 0x81, 66, 3, 4, 4, 0xf1, 0x81, 67, 0xff,
+                0xff, 13, 1, 0xff
             ]
         );
         let Message::Publish(decoded) = decode(&frame).unwrap() else {
@@ -529,7 +532,7 @@ mod tests {
         assert!(decode(&request).is_ok());
         request[0] = 0xf3; // Numeric keys alone do not make a map a tagged record.
         assert!(decode(&request).is_err());
-        assert!(decode(&[0xf4, 1, 1, 2, 1, 5, 0xf3, 0x81, 65, 1, 0xff, 0xff]).is_err());
-        assert!(decode(&[0xf4, 1, 1, 2, 2, 3, 1, 0xff]).is_err());
+        assert!(decode(&[0xf4, 2, 1, 5, 0xf3, 0x81, 65, 1, 0xff, 13, 1, 0xff]).is_err());
+        assert!(decode(&[0xf4, 2, 2, 3, 1, 13, 1, 0xff]).is_err());
     }
 }
